@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI BÁO CÁO CHUYỂN ĐỔI — MP Transformation</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Header Banner -->
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <div class="brand-badge">MP TRANSFORMATION</div>
+        <div>
+          <h1 class="app-title">AI BÁO CÁO CHUYỂN ĐỔI</h1>
+          <p class="app-subtitle">
+            Hệ thống Phân tích Báo cáo Thường niên &amp; Đánh giá Mức độ Chuyển đổi số Doanh nghiệp theo 06 Trụ cột – 18 Chỉ báo DTI
+          </p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <div class="system-status-pill" id="systemStatusPill">
+          <span class="status-dot"></span>
+          <span id="systemStatusText">PhoBERT + Hybrid RAG-LLM Sẵn sàng</span>
+        </div>
+        <button class="btn btn-primary" id="btnOpenUploadModal">
+          + Tải lên Báo cáo mới (PDF / Văn bản)
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Control Bar: Report Selector & AI Mode -->
+  <section class="control-bar">
+    <div class="control-bar-inner">
+      <div class="control-group">
+        <label for="reportSelector">Doanh nghiệp &amp; Báo cáo Thường niên:</label>
+        <div class="selector-row">
+          <select id="reportSelector" class="form-select"></select>
+          <button class="btn btn-outline" id="btnReanalyzeCurrent" title="Chạy lại pipeline phân tích cho báo cáo đang chọn">
+            Phân tích lại
+          </button>
+          <button class="btn btn-outline" id="btnDownloadSamplePdf" title="Tải tệp PDF gốc của báo cáo mẫu">
+            Tải PDF Báo cáo
+          </button>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <label for="aiModeSelector">Chế độ Động cơ AI (Multi-mode Engine):</label>
+        <select id="aiModeSelector" class="form-select">
+          <option value="local_builtin">Chạy Local (PhoBERT + RAG nội bộ)</option>
+          <option value="local_ollama">Chạy Local (Ollama Qwen2.5)</option>
+          <option value="online">Chạy Internet API (Gemini / OpenAI)</option>
+        </select>
+      </div>
+
+      <div class="control-group export-group">
+        <label>Xuất dữ liệu 18 Nhãn:</label>
+        <div class="btn-row">
+          <button class="btn btn-secondary" id="btnExportJson">JSON 18 Nhãn</button>
+          <button class="btn btn-secondary" id="btnExportCsv">CSV Báo cáo</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Navigation Tabs -->
+  <nav class="tabs-nav">
+    <div class="tabs-inner">
+      <button class="tab-btn active" data-tab="tab-dashboard">
+        1. Tổng quan &amp; Phân tích Báo cáo (18 Nhãn DTI)
+      </button>
+      <button class="tab-btn" data-tab="tab-reliability">
+        2. Phân tích Tỷ lệ Đáng tin &amp; Kiểm định Độ tin cậy (Bảng 3.5)
+      </button>
+      <button class="tab-btn" data-tab="tab-ner">
+        3. Tầng Lọc PhoBERT &amp; Nhận diện Thực thể (NER Inspector)
+      </button>
+      <button class="tab-btn" data-tab="tab-rubric">
+        4. Khung 18 Chỉ báo DTI &amp; Trọng số AHP – Entropy
+      </button>
+    </div>
+  </nav>
+
+  <!-- Main Workspace -->
+  <main class="main-container">
+    <!-- TAB 1: DASHBOARD & 18 INDICATORS -->
+    <section id="tab-dashboard" class="tab-panel active">
+      <!-- Report Meta Strip -->
+      <div class="report-meta-banner" id="reportMetaBanner">
+        <div class="meta-left">
+          <span class="ticker-tag" id="metaTicker">VCB</span>
+          <h2 id="metaCompanyName">Ngân hàng TMCP Ngoại thương Việt Nam (Vietcombank)</h2>
+          <span class="industry-tag" id="metaIndustry">Ngân hàng – Tài chính</span>
+          <span class="year-tag" id="metaYear">Năm 2024</span>
+        </div>
+        <div class="meta-right" id="metaStats">
+          <span>Số trang PDF: <strong id="metaPages">0</strong></span>
+          <span>Tổng phân đoạn: <strong id="metaChunks">0</strong></span>
+          <span>Phân đoạn CĐS (PhoBERT): <strong id="metaRelevantChunks">0</strong></span>
+        </div>
+      </div>
+
+      <!-- 4 KPI Cards -->
+      <div class="kpi-grid">
+        <div class="kpi-card kpi-blue">
+          <div class="kpi-header">
+            <span class="kpi-title">Điểm Chuyển đổi số DTI_AR (Thang 100)</span>
+            <span class="kpi-formula">Σ w_jk · (S_jk / 3) × 100</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value" id="kpiDtiScore">0.00</span>
+            <span class="kpi-unit">/ 100</span>
+          </div>
+          <div class="kpi-footer">
+            <span class="badge badge-maturity" id="kpiMaturityLevel">Mức 0</span>
+            <span class="kpi-subtext" id="kpiFinalScoreSub">Điểm sau xác nhận: --</span>
+          </div>
+        </div>
+
+        <div class="kpi-card kpi-emerald">
+          <div class="kpi-header">
+            <span class="kpi-title">Tỷ lệ Đáng tin của Báo cáo (R_report %)</span>
+            <span class="kpi-formula">0.35 V_quote + 0.25 V_rule + 0.25 V_nlp + 0.15 V_pdf</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value" id="kpiReliabilityRate">0.00</span>
+            <span class="kpi-unit">%</span>
+          </div>
+          <div class="kpi-footer">
+            <span class="badge badge-grade" id="kpiReliabilityGrade">Hạng A</span>
+            <span class="kpi-subtext">Kiểm chứng đa tầng tự động</span>
+          </div>
+        </div>
+
+        <div class="kpi-card kpi-purple">
+          <div class="kpi-header">
+            <span class="kpi-title">Tỷ lệ Trích dẫn Nguyên văn (Faithfulness %)</span>
+            <span class="kpi-formula">V_quote ≥ 0.90 trên các nhãn có bằng chứng</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value" id="kpiFaithfulnessRate">100.0</span>
+            <span class="kpi-unit">%</span>
+          </div>
+          <div class="kpi-footer">
+            <span class="badge badge-success">Chống ảo giác (Anti-Hallucination)</span>
+            <span class="kpi-subtext">Đối sánh chuỗi trực tiếp với PDF gốc</span>
+          </div>
+        </div>
+
+        <div class="kpi-card kpi-amber">
+          <div class="kpi-header">
+            <span class="kpi-title">Số Nhãn Đạt Kiểm Chứng (Verified / 18)</span>
+            <span class="kpi-formula">Khớp thực thể NER &amp; câu dẫn chứng</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value" id="kpiVerifiedCount">18</span>
+            <span class="kpi-unit">/ 18 nhãn</span>
+          </div>
+          <div class="kpi-footer">
+            <span class="badge badge-info" id="kpiReviewNeededBadge">0 nhãn cần rà soát</span>
+            <span class="kpi-subtext">Chuẩn 06 Trụ cột – 18 Chỉ báo DTI</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Charts Row: 6 Pillars & Industry Ranking -->
+      <div class="charts-grid">
+        <div class="card">
+          <div class="card-header">
+            <h3>Biểu đồ Điểm 06 Trụ cột Chuyển đổi số (CX, ST, IN, OP, CU, DA)</h3>
+            <span class="card-subtitle">So sánh Điểm AI đề xuất và Điểm Chuyên gia xác nhận (Thang 100 &amp; Thang 0–3)</span>
+          </div>
+          <div class="card-body">
+            <div id="pillarChartContainer" class="pillar-bars-container"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>So sánh Điểm DTI_AR &amp; Độ tin cậy giữa các Doanh nghiệp</h3>
+            <span class="card-subtitle">Đối sánh đa ngành: Ngân hàng (NH) – Công nghệ (CN) – Sản xuất (SX)</span>
+          </div>
+          <div class="card-body">
+            <div id="industryComparisonContainer" class="industry-comp-container"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Table of 18 Labeled DTI Indicators -->
+      <div class="card table-card">
+        <div class="card-header table-header-bar">
+          <div>
+            <h3>Bảng 18 Trường Dữ Liệu Được Gán Nhãn (CX1 → DA3) &amp; Kiểm Chứng Trích Dẫn</h3>
+            <span class="card-subtitle">
+              Nhấn vào nút <strong>Trang X</strong> để mở văn bản trang PDF gốc có tô sáng câu dẫn chứng nguyên văn. Chuyên gia có thể điều chỉnh điểm (0–3) và nhấn Lưu.
+            </span>
+          </div>
+          <div class="filter-controls">
+            <select id="filterPillar" class="form-select form-select-sm">
+              <option value="ALL">Tất cả Trụ cột (06 Trụ cột)</option>
+              <option value="CX">CX - Trải nghiệm số khách hàng</option>
+              <option value="ST">ST - Chiến lược chuyển đổi số</option>
+              <option value="IN">IN - Hạ tầng và công nghệ số</option>
+              <option value="OP">OP - Vận hành số hóa</option>
+              <option value="CU">CU - Văn hóa doanh nghiệp số</option>
+              <option value="DA">DA - Dữ liệu và tài sản thông tin</option>
+            </select>
+            <select id="filterStatus" class="form-select form-select-sm">
+              <option value="ALL">Tất cả Trạng thái Kiểm chứng</option>
+              <option value="VERIFIED">VERIFIED (Đạt kiểm chứng)</option>
+              <option value="NO_EVIDENCE">NO_EVIDENCE (Mức 0 - Không đề cập)</option>
+              <option value="SCORE_MISMATCH">SCORE_MISMATCH (Lệch luật thực thể)</option>
+              <option value="HALLUCINATION_RISK">HALLUCINATION_RISK (Cảnh báo trích dẫn)</option>
+              <option value="LOW_CONF">LOW_CONF (Độ tin cậy thấp)</option>
+            </select>
+            <button class="btn btn-primary btn-sm" id="btnSaveAllReviews">
+              Lưu Xác nhận Chuyên gia (HITL)
+            </button>
+          </div>
+        </div>
+
+        <div class="table-responsive">
+          <table class="data-table" id="indicatorsTable">
+            <thead>
+              <tr>
+                <th style="width: 72px;">Mã nhãn</th>
+                <th style="width: 190px;">Tên chỉ báo &amp; Trụ cột</th>
+                <th style="width: 95px;">Điểm AI (0–3)</th>
+                <th style="width: 95px;">Trọng số w_jk</th>
+                <th>Câu dẫn chứng nguyên văn (Evidence Quote) &amp; Thực thể NER</th>
+                <th style="width: 95px;">Nguồn PDF</th>
+                <th style="width: 195px;">Độ tin cậy trường R_k (%)</th>
+                <th style="width: 165px;">Chuyên gia xác nhận</th>
+              </tr>
+            </thead>
+            <tbody id="indicatorsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: RELIABILITY FORMULA & SYSTEM VALIDATION (TABLE 3.5) -->
+    <section id="tab-reliability" class="tab-panel">
+      <!-- Mathematical Formula Card -->
+      <div class="card formula-card">
+        <div class="card-header">
+          <h3>Mô hình Toán học Tính Tỷ lệ Đáng tin của Trường dữ liệu (R_k) và Báo cáo (R_report)</h3>
+          <span class="card-subtitle">Cơ chế định lượng độ tin cậy 4 thành phần độc lập cho từng nhãn trong 18 chỉ báo DTI</span>
+        </div>
+        <div class="card-body formula-grid">
+          <div class="formula-box">
+            <div class="formula-equation">
+              R<sub>k</sub> = 0.35 · V<sub>quote,k</sub> + 0.25 · V<sub>rule,k</sub> + 0.25 · V<sub>nlp,k</sub> + 0.15 · V<sub>pdf,k</sub>
+            </div>
+            <p class="formula-desc">
+              Tỷ lệ đáng tin tổng thể của báo cáo:
+              <strong>R<sub>report</sub> (%) = [ (0.70 · R̄<sub>active</sub> + 0.30 · R̄<sub>all</sub>) × 100% ]</strong>
+            </p>
+          </div>
+          <div class="formula-components">
+            <div class="f-item">
+              <span class="f-weight">35%</span>
+              <div>
+                <strong>V<sub>quote,k</sub> — Độ khớp câu dẫn chứng nguyên văn (Exact Quote Verification):</strong>
+                <p>Đối sánh trực tiếp chuỗi ký tự giữa <code>evidence_quote</code> và văn bản trang PDF gốc. Ngăn chặn triệt để hiện tượng LLM tự bịa số liệu (Hallucination).</p>
+              </div>
+            </div>
+            <div class="f-item">
+              <span class="f-weight">25%</span>
+              <div>
+                <strong>V<sub>rule,k</sub> — Độ nhất quán Luật Thực thể Rubric (Rubric–NER Consistency):</strong>
+                <p>Điểm 3 bắt buộc có thực thể định lượng <code>METRIC_NUM</code>; Điểm 2 bắt buộc có hệ thống <code>TECH_SYS</code> hoặc bộ máy <code>ORG_ROLE</code>; Điểm 1 khớp từ khóa kế hoạch <code>PLAN_KW</code>.</p>
+              </div>
+            </div>
+            <div class="f-item">
+              <span class="f-weight">25%</span>
+              <div>
+                <strong>V<sub>nlp,k</sub> — Độ tự tin PhoBERT &amp; Hybrid RAG Retrieval:</strong>
+                <p>Trung bình xác suất phân loại câu CĐS của PhoBERT (<code>P_phobert</code>) và điểm tương đồng truy hồi ngữ nghĩa kết hợp BM25.</p>
+              </div>
+            </div>
+            <div class="f-item">
+              <span class="f-weight">15%</span>
+              <div>
+                <strong>V<sub>pdf,k</sub> — Chất lượng văn bản trang PDF / OCR:</strong>
+                <p>Đánh giá độ sạch của văn bản trích xuất từ trang PDF gốc và độ tin cậy nhận dạng ký tự.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Per-Field Reliability Breakdown Chart for Current Report -->
+      <div class="card">
+        <div class="card-header">
+          <h3>Biểu đồ Độ tin cậy R_k (%) trên 18 Trường Dữ liệu của Báo cáo đang chọn</h3>
+          <span class="card-subtitle">Phân rã chi tiết 4 thành phần (V_quote, V_rule, V_nlp, V_pdf) và Cờ trạng thái kiểm chứng</span>
+        </div>
+        <div class="card-body">
+          <div id="fieldReliabilityChart" class="field-rel-grid"></div>
+        </div>
+      </div>
+
+      <!-- Table 3.5 System Validation Dashboard -->
+      <div class="card">
+        <div class="card-header">
+          <h3>Bảng Kiểm định Độ tin cậy Hệ thống — 3 Tầng Kiểm chứng (Bảng 3.5 Báo cáo Thực tập MP Transformation)</h3>
+          <span class="card-subtitle">
+            Kiểm định thực nghiệm trên tập Báo cáo Thường niên đối chiếu với Điểm chuẩn Chuyên gia (Ground-Truth HITL)
+          </span>
+        </div>
+        <div class="card-body">
+          <div class="table-responsive">
+            <table class="data-table" id="validationTable35">
+              <thead>
+                <tr>
+                  <th>Tầng kiểm chứng</th>
+                  <th>Chỉ số Đánh giá &amp; Kiểm định</th>
+                  <th>Ký hiệu Toán học</th>
+                  <th>Ngưỡng Yêu cầu Đề án</th>
+                  <th>Giá trị Thực tế Hệ thống</th>
+                  <th>Kết luận Kiểm định</th>
+                </tr>
+              </thead>
+              <tbody id="validationTable35Body"></tbody>
+            </table>
+          </div>
+
+          <div class="sub-grid-2 mt-16">
+            <div>
+              <h4 class="section-subtitle">Tương quan Biến – Tổng (Item-Total Correlation) của 18 Chỉ báo DTI</h4>
+              <div id="itemTotalCorrelationGrid" class="corr-grid"></div>
+            </div>
+            <div>
+              <h4 class="section-subtitle">Đối sánh Điểm AI vs Điểm Chuyên gia theo từng Doanh nghiệp</h4>
+              <div id="perReportValidationTable" class="table-responsive"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: PHOBERT FILTER & NER INSPECTOR -->
+    <section id="tab-ner" class="tab-panel">
+      <div class="kpi-grid kpi-grid-3">
+        <div class="kpi-card kpi-blue">
+          <div class="kpi-header">
+            <span class="kpi-title">Tổng số Phân đoạn (Chunks) từ PDF</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value" id="nerTotalChunks">0</span>
+            <span class="kpi-unit">chunks</span>
+          </div>
+          <div class="kpi-footer">
+            <span class="kpi-subtext">Chia đoạn theo câu (~320 từ/chunk, overlap 45 từ)</span>
+          </div>
+        </div>
+
+        <div class="kpi-card kpi-emerald">
+          <div class="kpi-header">
+            <span class="kpi-title">Phân đoạn CĐS Giữ lại (is_dti_relevant = 1)</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value" id="nerRelevantChunks">0</span>
+            <span class="kpi-unit">chunks</span>
+          </div>
+          <div class="kpi-footer">
+            <span class="badge badge-success" id="nerNoiseRemovedBadge">Đã lọc bỏ nhiễu kế toán</span>
+          </div>
+        </div>
+
+        <div class="kpi-card kpi-purple">
+          <div class="kpi-header">
+            <span class="kpi-title">Hiệu năng Tầng Lọc PhoBERT (Benchmark F1)</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value" id="nerPhobertF1">92.0</span>
+            <span class="kpi-unit">%</span>
+          </div>
+          <div class="kpi-footer">
+            <span class="kpi-subtext" id="nerPhobertPrSub">Precision: --% | Recall: --%</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header table-header-bar">
+          <div>
+            <h3>Trình Kiểm tra Phân đoạn Văn bản PhoBERT &amp; Nhận diện Thực thể Có tên (NER Inspector)</h3>
+            <span class="card-subtitle">
+              Hiển thị xác suất phân loại <code>P(DTI_relevant)</code> của PhoBERT và 4 nhóm thực thể:
+              <span class="ner-chip ner-TECH_SYS">TECH_SYS (Hệ thống/Công nghệ)</span>
+              <span class="ner-chip ner-METRIC_NUM">METRIC_NUM (Số liệu Định lượng)</span>
+              <span class="ner-chip ner-ORG_ROLE">ORG_ROLE (Tổ chức/Lãnh đạo)</span>
+              <span class="ner-chip ner-PLAN_KW">PLAN_KW (Từ khóa Kế hoạch)</span>
+            </span>
+          </div>
+          <div class="filter-controls">
+            <select id="nerRelevanceFilter" class="form-select form-select-sm" style="width:auto; min-width:165px;">
+              <option value="all">Tất cả phân đoạn</option>
+              <option value="relevant">Chỉ đoạn CĐS (1)</option>
+              <option value="noise">Nhiễu kế toán (0)</option>
+            </select>
+            <input
+              type="text"
+              id="nerSearchInput"
+              class="form-input form-input-sm"
+              placeholder="Tìm kiếm từ khóa, hệ thống (SAP, Cloud, AI, eKYC...)"
+            />
+          </div>
+        </div>
+        <div id="nerFontWarningBanner" class="hidden" style="margin: 12px 16px 0; padding: 10px 14px; border-radius: 8px; background: #fffbeb; border: 1px solid #f59e0b; color: #92400e; font-size: 13px;"></div>
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width: 110px;">Mã Chunk</th>
+                <th style="width: 85px;">Trang PDF</th>
+                <th style="width: 150px;">Xác suất PhoBERT</th>
+                <th>Nội dung Văn bản Phân đoạn &amp; Tô sáng Thực thể</th>
+                <th style="width: 280px;">Thực thể NER Trích xuất</th>
+              </tr>
+            </thead>
+            <tbody id="nerChunksTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: 18 DTI RUBRIC & AHP-ENTROPY WEIGHTS -->
+    <section id="tab-rubric" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h3>So sánh Trọng số Chủ quan (w^AHP), Trọng số Khách quan (w^Entropy) &amp; Trọng số Kết hợp (w_jk)</h3>
+          <span class="card-subtitle">
+            Công thức kết hợp: <strong>w<sub>jk</sub> = α · w<sub>jk</sub><sup>AHP</sup> + (1 − α) · w<sub>jk</sub><sup>Entropy</sup></strong> (với α = 0.50, tổng 18 trọng số Σ w<sub>jk</sub> = 1.0000)
+          </span>
+        </div>
+        <div class="card-body">
+          <div id="weightsComparisonChart" class="weights-chart-box"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Khung Đánh giá 06 Trụ cột – 18 Chỉ báo Chuyển đổi số (DTI) &amp; Rubric Chấm điểm (0–3)</h3>
+          <span class="card-subtitle">
+            Chuẩn hóa theo Quyết định 2158/QĐ-BTTTT và Đề án Tốt nghiệp MP Transformation
+          </span>
+        </div>
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width: 70px;">Mã</th>
+                <th style="width: 190px;">Chỉ báo &amp; Câu hỏi Kiểm chứng</th>
+                <th style="width: 130px;">Trọng số (AHP / Entropy / Kết hợp)</th>
+                <th>Mức 0 (Chưa đề cập)</th>
+                <th>Mức 1 (Định hướng / Kế hoạch)</th>
+                <th>Mức 2 (Đang triển khai / Vận hành)</th>
+                <th>Mức 3 (Vận hành hiệu quả + Số liệu)</th>
+              </tr>
+            </thead>
+            <tbody id="rubricTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL 1: PDF PAGE SOURCE VIEWER WITH HIGHLIGHTED QUOTE -->
+  <div class="modal-backdrop hidden" id="pageViewerModal">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 id="modalPageTitle">Đối chiếu Văn bản Trang PDF Gốc</h3>
+          <p class="modal-subtitle" id="modalPageSubtitle">Kiểm chứng trích dẫn nguyên văn (Evidence Grounding)</p>
+        </div>
+        <button class="modal-close" id="btnClosePageModal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="quote-verification-banner" id="modalQuoteBanner">
+          <div><strong>Câu dẫn chứng AI trích xuất:</strong></div>
+          <blockquote id="modalQuoteText"></blockquote>
+          <div class="modal-NER-row" id="modalEntitiesRow"></div>
+        </div>
+        <div class="pdf-page-content-box">
+          <div class="pdf-page-header-strip">
+            <span id="modalPdfSectionTitle">Nội dung trang PDF</span>
+            <span class="badge badge-success" id="modalQuoteMatchBadge">Khớp nguyên văn 100%</span>
+          </div>
+          <div class="pdf-page-text" id="modalPdfPageText"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="btnPrevPage">← Trang trước</button>
+        <span id="modalPageIndicator">Trang 1</span>
+        <button class="btn btn-outline" id="btnNextPage">Trang sau →</button>
+        <button class="btn btn-primary" id="btnClosePageModalBottom">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: UPLOAD NEW REPORT -->
+  <div class="modal-backdrop hidden" id="uploadReportModal">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3>Tải lên Báo cáo Thường niên Mới (PDF / Văn bản)</h3>
+          <p class="modal-subtitle">Hệ thống tự động trích xuất văn bản theo trang, lọc nhiễu bằng PhoBERT và gán 18 nhãn DTI</p>
+        </div>
+        <button class="modal-close" id="btnCloseUploadModal">&times;</button>
+      </div>
+      <form id="uploadReportForm" class="modal-body">
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="uploadTicker">Mã Chứng khoán / Viết tắt (*)</label>
+            <input type="text" id="uploadTicker" name="ticker" class="form-input" placeholder="VD: MBB, TCB, MWG..." required />
+          </div>
+          <div class="form-field">
+            <label for="uploadYear">Năm Báo cáo (*)</label>
+            <select id="uploadYear" name="fiscal_year" class="form-select">
+              <option value="2025">2025</option>
+              <option value="2024" selected>2024</option>
+              <option value="2023">2023</option>
+              <option value="2022">2022</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="uploadCompanyName">Tên Doanh nghiệp (*)</label>
+            <input type="text" id="uploadCompanyName" name="company_name" class="form-input" placeholder="VD: Ngân hàng TMCP Quân Đội" required />
+          </div>
+          <div class="form-field">
+            <label for="uploadIndustry">Ngành nghề mục tiêu (*)</label>
+            <select id="uploadIndustry" name="industry_id" class="form-select">
+              <option value="NH">NH — Ngân hàng – Tài chính</option>
+              <option value="CN">CN — Công nghệ – Viễn thông</option>
+              <option value="SX">SX — Sản xuất – Bán lẻ</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="uploadMode">Chế độ AI Phân tích</label>
+            <select id="uploadMode" name="mode" class="form-select">
+              <option value="local_builtin">Chạy Local (PhoBERT + RAG nội bộ)</option>
+              <option value="local_ollama">Chạy Local (Ollama Qwen2.5)</option>
+              <option value="online">Chạy Internet API (Gemini / OpenAI)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="uploadApiKey">API Key (Tùy chọn nếu dùng Internet API)</label>
+            <input type="password" id="uploadApiKey" name="api_key" class="form-input" placeholder="Nhập Gemini / OpenAI API Key..." />
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="uploadFile">Chọn Tệp Báo cáo Thường niên (.pdf, .txt, .md)</label>
+          <input type="file" id="uploadFile" name="file" class="form-input" accept=".pdf,.txt,.md" />
+        </div>
+
+        <div class="form-field">
+          <label for="uploadRawText">Hoặc dán trực tiếp nội dung Báo cáo Thường niên vào đây:</label>
+          <textarea
+            id="uploadRawText"
+            name="raw_text"
+            rows="6"
+            class="form-textarea"
+            placeholder="Dán nội dung báo cáo thường niên (có thể dùng --- Trang 1 --- để phân trang)..."
+          ></textarea>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline" id="btnCancelUploadModal">Hủy</button>
+          <button type="submit" class="btn btn-primary" id="btnSubmitUpload">
+            Bắt đầu Phân tích 18 Nhãn DTI
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,70 @@
+================================================================================
+HƯỚNG DẪN CHẠY THỬ PHẦN MỀM "AI BÁO CÁO CHUYỂN ĐỔI" (DÀNH CHO GIẢNG VIÊN HƯỚNG DẪN)
+Đề án Tốt nghiệp — Đơn vị thực tập: MP Transformation
+Giảng viên hướng dẫn: PGS.TS. Nguyễn Thị Kim Sơn
+================================================================================
+
+Kính gửi Cô PGS.TS. Nguyễn Thị Kim Sơn,
+
+Bộ đóng gói phần mềm "AI BÁO CÁO CHUYỂN ĐỔI" được thiết kế để Cô có thể chạy thử
+trực tiếp trên máy tính Windows chỉ với 01 cú nhấp chuột mà KHÔNG CẦN cài đặt Python
+hay bất kỳ thư viện phụ thuộc nào.
+
+--------------------------------------------------------------------------------
+I. CÁCH KHỞI CHẠY NHANH (CHỌN 1 TRONG 3 CÁCH ĐỀU ĐƯỢC)
+--------------------------------------------------------------------------------
+- CÁCH 1 (Khuyên dùng - Ứng dụng Desktop):
+  Nhấp đúp chuột vào tệp:
+      Chay_Phan_Mem_AI_Bao_Cao_Chuyen_Doi.bat
+  hoặc tệp thực thi:
+      AI_Bao_Cao_Chuyen_Doi/AI_Bao_Cao_Chuyen_Doi.exe
+
+- CÁCH 2 (Chạy trực tiếp bản Độc lập 1 tệp duy nhất - Không cần cài đặt):
+  Nhấp đúp chuột trực tiếp vào tệp:
+      AI_Bao_Cao_Chuyen_Doi_Standalone.html
+  (Tệp này đã tích hợp sẵn toàn bộ giao diện, cơ sở dữ liệu 06 Báo cáo thường niên
+  mẫu đã phân tích của Vietcombank, BIDV, FPT, Viettel Construction, Hòa Phát,
+  Vinamilk cùng bộ máy chấm điểm 18 chỉ báo DTI & kiểm định Bảng 3.5 hoạt động
+  100% Offline trên mọi trình duyệt Microsoft Edge / Google Chrome).
+
+- CÁCH 3 (Nếu máy tính có cài đặt Python và muốn chạy máy chủ FastAPI đầy đủ):
+  Mở Terminal tại thư mục `AI_Bao_Cao_Chuyen_Doi` và chạy:
+      python desktop_launcher.py
+
+--------------------------------------------------------------------------------
+II. CÁC TÍNH NĂNG CHÍNH ĐỂ CÔ TRẢI NGHIỆM & KIỂM ĐỊNH
+--------------------------------------------------------------------------------
+1. Phân hệ 1 — Tổng quan & Phân tích Báo cáo (18 Nhãn DTI):
+   - Chuyển đổi giữa 06 Báo cáo thường niên thuộc 03 ngành:
+     + Ngân hàng – Tài chính (NH): Vietcombank (VCB 2024), BIDV (BIDV 2023)
+     + Công nghệ – Viễn thông (CN): FPT (FPT 2024), Viettel Construction (CTR 2023)
+     + Sản xuất – Bán lẻ (SX): Hòa Phát (HPG 2024), Vinamilk (VNM 2023)
+   - Xem 04 thẻ chỉ số KPI: Điểm chuyển đổi số DTI_AR (Thang 100), Tỷ lệ đáng tin
+     của báo cáo (R_report %), Tỷ lệ trích dẫn nguyên văn (Faithfulness %), và Số
+     nhãn đạt kiểm chứng (Verified / 18).
+   - Trong Bảng 18 Trường dữ liệu (CX1 -> DA3):
+     + Nhấn vào nút [Trang X] ở bất kỳ dòng nào để mở Cửa sổ Đối chiếu Trang PDF Gốc
+       với câu dẫn chứng nguyên văn được tô sáng (Highlight) trực tiếp.
+     + Thay đổi điểm ở cột "Chuyên gia xác nhận (0-3)" và nhấn [Lưu] để kiểm nghiệm
+       cơ chế Human-in-the-Loop (HITL) tự động cập nhật lại điểm DTI_AR và trọng số.
+   - Nhấn nút [+ Tải lên Báo cáo mới (PDF / Văn bản)] ở góc phải trên cùng để tải thử
+     một tệp báo cáo mới hoặc dán đoạn văn bản tiếng Việt bất kỳ vào hệ thống.
+   - Xuất kết quả ra tệp [JSON 18 Nhãn] hoặc [CSV Báo cáo] (hỗ trợ tiếng Việt UTF-8).
+
+2. Phân hệ 2 — Phân tích Tỷ lệ Đáng tin & Kiểm định Độ tin cậy (Bảng 3.5 Đề án):
+   - Xem công thức định lượng độ tin cậy trường dữ liệu:
+       R_k = 0.35 * V_quote + 0.25 * V_rule + 0.25 * V_nlp + 0.15 * V_pdf
+   - Xem Bảng Kiểm định Độ tin cậy Hệ thống 3 Tầng (Bảng 3.5):
+     + Tầng 1: Hệ số Cronbach's Alpha (>= 0.70) & Tỷ số nhất quán AHP (CR < 0.10).
+     + Tầng 2: Hệ số Cohen's Kappa có trọng số (>= 0.70), Spearman's rho (>= 0.80),
+       Sai số tuyệt đối trung bình MAE (<= 0.35).
+     + Tầng 3: Điểm F1-Score tầng lọc PhoBERT (>= 85%) & Faithfulness Rate (>= 90%).
+
+3. Phân hệ 3 — Tầng Lọc PhoBERT & Nhận diện Thực thể (NER Inspector):
+   - Quan sát tỷ lệ phân đoạn nhiễu kế toán bị loại bỏ bởi PhoBERT và tìm kiếm
+     các thực thể TECH_SYS, METRIC_NUM, ORG_ROLE, PLAN_KW.
+
+4. Phân hệ 4 — Khung 18 Chỉ báo DTI & Trọng số AHP – Entropy:
+   - Đối chiếu Rubric chấm điểm 4 mức (0-3) và bộ trọng số lai ghép giữa Chuyên gia
+     (AHP) và Dữ liệu khách quan (Entropy).
+================================================================================
