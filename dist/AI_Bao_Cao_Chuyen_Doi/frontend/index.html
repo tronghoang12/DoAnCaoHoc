@@ -54,6 +54,7 @@
           <option value="local_ollama">Chạy Local (Ollama Qwen2.5)</option>
           <option value="online">Chạy Internet API (Gemini / OpenAI)</option>
         </select>
+        <div id="runtimeModeNotice" class="rationale-text" style="margin-top:4px;"></div>
       </div>
 
       <div class="control-group export-group">
@@ -86,6 +87,7 @@
 
   <!-- Main Workspace -->
   <main class="main-container">
+    <div id="apiOfflineWarningBanner" class="hidden" style="margin-bottom: 12px; padding: 10px 16px; border-radius: 8px; background: #fef3c7; border: 1px solid #f59e0b; color: #92400e; font-size: 13.5px; font-weight: 600;"></div>
     <!-- TAB 1: DASHBOARD & 18 INDICATORS -->
     <section id="tab-dashboard" class="tab-panel active">
       <!-- Report Meta Strip -->
@@ -209,13 +211,24 @@
               <option value="DA">DA - Dữ liệu và tài sản thông tin</option>
             </select>
             <select id="filterStatus" class="form-select form-select-sm">
-              <option value="ALL">Tất cả Trạng thái Kiểm chứng</option>
-              <option value="VERIFIED">VERIFIED (Đạt kiểm chứng)</option>
-              <option value="NO_EVIDENCE">NO_EVIDENCE (Mức 0 - Không đề cập)</option>
+              <option value="ALL">Tất cả Kiểm chứng Tự động (status_flag)</option>
+              <option value="VERIFIED">VERIFIED (Đủ minh chứng quy tắc)</option>
+              <option value="VERIFIED_ZERO">VERIFIED_ZERO (Xác nhận mức 0)</option>
+              <option value="NEEDS_REVIEW">NEEDS_REVIEW (Cần rà soát)</option>
+              <option value="NO_EVIDENCE">NO_EVIDENCE (Không có minh chứng)</option>
+              <option value="INSUFFICIENT_DATA">INSUFFICIENT_DATA (Không đủ dữ liệu / Cần OCR)</option>
               <option value="SCORE_MISMATCH">SCORE_MISMATCH (Lệch luật thực thể)</option>
               <option value="HALLUCINATION_RISK">HALLUCINATION_RISK (Cảnh báo trích dẫn)</option>
-              <option value="LOW_CONF">LOW_CONF (Độ tin cậy thấp)</option>
             </select>
+            <input
+              type="text"
+              id="reviewerNameInput"
+              class="form-input form-input-sm"
+              style="width: 195px;"
+              placeholder="Tên người duyệt (HITL)..."
+              value="Chuyên gia đánh giá"
+              title="Tên chuyên gia thực hiện rà soát &amp; xác nhận HITL"
+            />
             <button class="btn btn-primary btn-sm" id="btnSaveAllReviews">
               Lưu Xác nhận Chuyên gia (HITL)
             </button>
@@ -232,8 +245,8 @@
                 <th style="width: 95px;">Trọng số w_jk</th>
                 <th>Câu dẫn chứng nguyên văn (Evidence Quote) &amp; Thực thể NER</th>
                 <th style="width: 95px;">Nguồn PDF</th>
-                <th style="width: 195px;">Độ tin cậy trường R_k (%)</th>
-                <th style="width: 165px;">Chuyên gia xác nhận</th>
+                <th style="width: 205px;">Kiểm chứng Tự động &amp; R_k (%)</th>
+                <th style="width: 195px;">Chuyên gia Duyệt (HITL)</th>
               </tr>
             </thead>
             <tbody id="indicatorsTableBody"></tbody>
@@ -554,6 +567,7 @@
               <option value="local_ollama">Chạy Local (Ollama Qwen2.5)</option>
               <option value="online">Chạy Internet API (Gemini / OpenAI)</option>
             </select>
+            <div id="uploadModeNotice" class="rationale-text" style="margin-top:4px;"></div>
           </div>
           <div class="form-field">
             <label for="uploadApiKey">API Key (Tùy chọn nếu dùng Internet API)</label>

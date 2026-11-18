@@ -629,14 +629,16 @@ def test_11_vietnamese_pdf_font_repair_and_real_pymupdf_extraction():
     assert "Báo cáo đổi mới ấn" in repaired_nfd
     assert "\ufffd" not in repaired_nfd and "\uE001" not in repaired_nfd
 
-    # (e) Scanned / empty binary PDF never leaks %PDF stream bytes
+    # (e) Scanned / empty binary PDF never leaks %PDF stream bytes and does not fabricate OCR
     empty_pdf_bytes = (
         b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\nstartxref\n0\n%%EOF"
     )
     scanned_pages = extract_pages_from_pdf(empty_pdf_bytes, filename="FPT_Scan_2024.pdf")
     assert len(scanned_pages) == 1
     assert "%PDF" not in scanned_pages[0]["clean_text"]
-    assert scanned_pages[0]["is_ocr"] is True
+    assert scanned_pages[0]["is_readable"] is False
+    assert scanned_pages[0]["is_ocr"] is False
+    assert scanned_pages[0]["ocr_confidence"] is None
 
     # (f) Multi-page PDF with corrupted Page 1 + clean DTI Page 2 prioritizes clean DTI chunks in Tab 3
     doc2 = pymupdf.open()
@@ -846,6 +848,594 @@ def test_12_standalone_html_offline_pdf_extractor_and_no_binary_text_leak():
             assert out_json["warn"] == ""
 
 
+# ==============================================================================
+# 5. KIỂM THỬ HỒI QUY 10 NHẬN XÉT KỸ THUẬT CỦA GVHD (ADVISOR FINDINGS #1 .. #10)
+# ==============================================================================
+
+def test_advisor_01_honest_metrics_no_clamping():
+    """
+    Finding #1:
+    - AI scores [68.83, 66.67] vs Expert scores [66.67, 68.83] -> spearman_rho == -1.0 (NOT 0.9429).
+    - Constant total scores across reports -> cronbach_alpha is None and status == INSUFFICIENT_DATA (NOT 0.82).
+    - Negative/zero item-total correlations are NOT clamped to 0.32.
+    - Empty evaluation data returns f1 is None (NOT 0.9231).
+    """
+    from backend import nlp_phobert_ner, weighting_reliability
+
+    # 1. Inverted rank Spearman counterexample: [68.83, 66.67] vs [66.67, 68.83] -> -1.0
+    rho_direct = weighting_reliability.compute_spearman_rho([68.83, 66.67], [66.67, 68.83])
+    assert rho_direct == -1.0, f"Expected spearman_rho == -1.0, got {rho_direct}"
+    sys_inverted = weighting_reliability.compute_system_validation_metrics([68.83, 66.67], [66.67, 68.83])
+    assert sys_inverted["spearman_rho"] == -1.0, f"Expected system spearman_rho == -1.0, got {sys_inverted['spearman_rho']}"
+
+    # 2. Constant total scores across reports -> cronbach_alpha is None (NOT 0.82)
+    constant_profiles = [
+        [2.0] * 18,
+        [2.0] * 18,
+        [2.0] * 18,
+    ]
+    ca_info = weighting_reliability.compute_cronbach_alpha(constant_profiles)
+    assert ca_info["cronbach_alpha"] is None
+    assert ca_info["alpha_status"] == "INSUFFICIENT_DATA"
+
+    alternating_constant_total = [
+        [3.0 if k % 2 == 0 else 1.0 for k in range(18)],
+        [1.0 if k % 2 == 0 else 3.0 for k in range(18)],
+    ]
+    ca_alt = weighting_reliability.compute_cronbach_alpha(alternating_constant_total)
+    assert ca_alt["cronbach_alpha"] is None
+    assert ca_alt["alpha_status"] == "INSUFFICIENT_DATA"
+
+    # 3. Negative and zero-variance item-total correlations are NOT clamped to 0.32
+    # Item 0 (CX1) moves opposite to items 2..17; Item 1 (CX2) is constant (zero variance -> None)
+    neg_corr_matrix = [
+        [3.0, 2.0] + [0.0] * 16,
+        [2.0, 2.0] + [1.0] * 16,
+        [1.0, 2.0] + [2.0] * 16,
+        [0.0, 2.0] + [3.0] * 16,
+    ]
+    item_corrs = weighting_reliability.compute_item_total_correlations(neg_corr_matrix, EXPECTED_FIELD_CODES)
+    assert item_corrs["CX1"] is not None and item_corrs["CX1"] < 0.0, f"Expected negative correlation for CX1, got {item_corrs['CX1']}"
+    assert item_corrs["CX1"] == -1.0
+    assert item_corrs["CX2"] is None, f"Expected None for zero-variance item CX2, got {item_corrs['CX2']}"
+
+    # 4. Empty evaluation data returns f1 is None (NOT 0.9231)
+    empty_bin = weighting_reliability.compute_binary_classification_metrics([], [])
+    assert empty_bin["f1"] is None and empty_bin["f1_score"] is None
+    assert empty_bin["precision"] is None and empty_bin["recall"] is None
+    assert empty_bin["status"] == "INSUFFICIENT_DATA"
+
+    sys_empty = weighting_reliability.compute_system_validation_metrics([], [], phobert_eval={})
+    assert sys_empty["f1"] is None and sys_empty["f1_score"] is None
+    assert sys_empty["phobert_metrics"]["f1_score"] is None
+
+    pf_empty = nlp_phobert_ner.PhoBERTFilter().evaluate_on_benchmark([])
+    assert pf_empty["f1"] is None and pf_empty["f1_score"] is None
+
+
+def test_advisor_02_no_fake_expert_agreement_when_pending():
+    """
+    Finding #2:
+    - Saving a newly analyzed report without expert scores sets all 18 indicators to
+      expert_score is None and expert_review_status == 'PENDING'.
+    - Querying validation metrics on a DB/report where all 18 fields are PENDING returns
+      cohen_kappa_w is None, spearman_rho is None, mae_score is None (NEVER Kappa=1, Spearman=1, MAE=0).
+    """
+    import tempfile
+    from pathlib import Path
+    from backend import database, rag_llm_engine
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_db = str(Path(td) / "test_pending.sqlite")
+        database.init_db(tmp_db)
+
+        pages = [
+            {
+                "page_no": 1,
+                "raw_text": "Năm 2024, doanh nghiệp đã triển khai hệ thống ERP SAP S/4HANA phục vụ 500 nhân viên.",
+                "clean_text": "Năm 2024, doanh nghiệp đã triển khai hệ thống ERP SAP S/4HANA phục vụ 500 nhân viên.",
+                "section_title": "Báo cáo Chuyển đổi số",
+                "readable": True,
+                "is_readable": True,
+                "is_ocr": False,
+                "ocr_confidence": None,
+            }
+        ]
+        meta = {
+            "report_id": "PENDING_TEST_2024",
+            "ticker": "PNT",
+            "company_name": "Công ty Kiểm thử Pending",
+            "industry_id": "CN",
+            "fiscal_year": 2024,
+        }
+        analyzed = rag_llm_engine.analyze_report_pipeline(pages=pages, metadata=meta, mode="local_builtin")
+        saved = database.save_analyzed_report(
+            result_dict=analyzed,
+            pages=pages,
+            expert_scores=None,
+            db_path=tmp_db,
+        )
+
+        indicators = saved["labeled_18_indicators"]
+        assert len(indicators) == 18
+        for item in indicators:
+            assert item["expert_score"] is None, f"Expected expert_score is None for {item['field_code']}, got {item['expert_score']}"
+            assert item["expert_review_status"] == "PENDING", f"Expected PENDING for {item['field_code']}, got {item['expert_review_status']}"
+
+        val_metrics = database.get_validation_metrics_from_db(db_path=tmp_db)
+        assert val_metrics["reviewed_pairs_count"] == 0
+        assert val_metrics["cohen_kappa_w"] is None
+        assert val_metrics["cohen_kappa_weighted"] is None
+        assert val_metrics["spearman_rho"] is None
+        assert val_metrics["mae_score"] is None
+        assert val_metrics["mae"] is None
+        assert val_metrics["validation_status"] == "INSUFFICIENT_EXPERT_DATA"
+
+
+def test_advisor_03_standalone_and_backend_erp_counterexamples():
+    """
+    Finding #3:
+    Tests BOTH Python backend and Standalone HTML JS engine (via Node.js) on the advisor's 3 exact ERP inputs
+    and verifies empty upload rejection (HTTP 400).
+    """
+    from pathlib import Path
+    import shutil
+    import sqlite3
+    import subprocess
+    import tempfile
+    from app import app
+    from backend import database, rag_llm_engine
+
+    case_1 = "Doanh nghiệp đã triển khai hệ thống ERP."
+    case_2 = "Doanh nghiệp đã triển khai hệ thống ERP phục vụ 100 nhân viên."
+    case_3 = "Doanh nghiệp chưa triển khai hệ thống ERP và dự kiến triển khai trong năm 2030."
+
+    def _run_py_text(txt: str, rid: str):
+        pages = [
+            {
+                "page_no": 1,
+                "raw_text": txt,
+                "clean_text": txt,
+                "section_title": "Trang 1",
+                "readable": True,
+                "is_readable": True,
+                "is_ocr": False,
+                "ocr_confidence": None,
+            }
+        ]
+        return rag_llm_engine.analyze_report_pipeline(
+            pages=pages,
+            metadata={"report_id": rid, "ticker": rid, "company_name": rid, "industry_id": "SX", "fiscal_year": 2024},
+            mode="local_builtin",
+        )
+
+    # --- Python Backend Verification ---
+    r1 = _run_py_text(case_1, "ERP_CASE_1")
+    by_code_1 = {x["field_code"]: x for x in r1["labeled_18_indicators"]}
+    assert by_code_1["IN2"]["score_suggested"] == 2
+    for fc in EXPECTED_FIELD_CODES:
+        assert by_code_1[fc]["expert_review_status"] == "PENDING"
+        if fc != "IN2":
+            assert by_code_1[fc]["score_suggested"] == 0, f"Case 1: {fc} should be 0, got {by_code_1[fc]['score_suggested']}"
+            assert by_code_1[fc]["status_flag"] == "NO_EVIDENCE"
+    assert r1["overall_evaluation"]["dti_ar_score_100"] < 15.0
+
+    r2 = _run_py_text(case_2, "ERP_CASE_2")
+    by_code_2 = {x["field_code"]: x for x in r2["labeled_18_indicators"]}
+    assert by_code_2["IN2"]["score_suggested"] == 3
+    for fc in EXPECTED_FIELD_CODES:
+        assert by_code_2[fc]["expert_review_status"] == "PENDING"
+        if fc != "IN2":
+            assert by_code_2[fc]["score_suggested"] == 0, f"Case 2: {fc} should be 0, got {by_code_2[fc]['score_suggested']}"
+            assert by_code_2[fc]["status_flag"] == "NO_EVIDENCE"
+    assert r2["overall_evaluation"]["dti_ar_score_100"] < 15.0
+
+    r3 = _run_py_text(case_3, "ERP_CASE_3")
+    by_code_3 = {x["field_code"]: x for x in r3["labeled_18_indicators"]}
+    assert by_code_3["IN2"]["score_suggested"] <= 1
+    for fc in EXPECTED_FIELD_CODES:
+        assert by_code_3[fc]["expert_review_status"] == "PENDING"
+        if fc != "IN2":
+            assert by_code_3[fc]["score_suggested"] == 0, f"Case 3: {fc} should be 0, got {by_code_3[fc]['score_suggested']}"
+            assert by_code_3[fc]["status_flag"] == "NO_EVIDENCE"
+    assert r3["overall_evaluation"]["dti_ar_score_100"] < 10.0
+
+    # --- Python Upload Endpoint Empty File/Text Rejection (HTTP 400) ---
+    with TestClient(app) as client:
+        resp_empty = client.post(
+            "/api/analyze-upload",
+            data={
+                "ticker": "EMPTY_CO",
+                "company_name": "Công ty Không File Không Text",
+                "industry_id": "CN",
+                "fiscal_year": "2024",
+                "raw_text": "   ",
+            },
+        )
+        assert resp_empty.status_code == 400, f"Expected HTTP 400 on empty upload, got {resp_empty.status_code}"
+
+    # --- Standalone HTML JS Engine Verification (via Node.js) ---
+    root_dir = Path(__file__).resolve().parent.parent
+    standalone_html = root_dir / "dist" / "AI_Bao_Cao_Chuyen_Doi_Standalone.html"
+    assert standalone_html.exists()
+    html = standalone_html.read_text(encoding="utf-8")
+
+    assert shutil.which("node"), "Node.js is required to verify Standalone HTML JS engine"
+    i1 = html.find("window.__STANDALONE_DATA__ = ")
+    i2 = html.find("\n/**\n * Frontend Application Logic")
+    assert i1 != -1 and i2 != -1
+
+    js_harness = (
+        "global.window = { location: { protocol: 'file:' }, fetch: async () => { throw new Error('offline'); }, open: () => null };\n"
+        "global.localStorage = { getItem: () => null, setItem: () => {} };\n"
+        + html[i1:i2].replace("window.__STANDALONE_DATA__", "global.window.__STANDALONE_DATA__")
+        + """
+(async () => {
+  async function postUpload(rawText, ticker) {
+    const fd = new FormData();
+    fd.append('ticker', ticker);
+    fd.append('company_name', 'Công ty ' + ticker);
+    fd.append('industry_id', 'SX');
+    fd.append('fiscal_year', '2024');
+    if (rawText !== null) fd.append('raw_text', rawText);
+    const resp = await global.window.fetch('/api/analyze-upload', { method: 'POST', body: fd });
+    const body = await resp.json();
+    return { status: resp.status, body };
+  }
+  const c1 = await postUpload("Doanh nghiệp đã triển khai hệ thống ERP.", "JS1");
+  const c2 = await postUpload("Doanh nghiệp đã triển khai hệ thống ERP phục vụ 100 nhân viên.", "JS2");
+  const c3 = await postUpload("Doanh nghiệp chưa triển khai hệ thống ERP và dự kiến triển khai trong năm 2030.", "JS3");
+  const cEmpty = await postUpload("   ", "JSEMPTY");
+  console.log(JSON.stringify({ c1, c2, c3, cEmpty }));
+})();
+"""
+    )
+    with tempfile.TemporaryDirectory() as td:
+        js_p = Path(td) / "erp_counterexamples.js"
+        js_p.write_text(js_harness, encoding="utf-8")
+        proc = subprocess.run(["node", str(js_p)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        assert proc.returncode == 0, f"Node standalone ERP test failed: {proc.stderr}"
+        js_out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+        # Verify Case 1 in Standalone JS
+        assert js_out["c1"]["status"] == 200
+        b1 = js_out["c1"]["body"]
+        map1 = {x["field_code"]: x for x in b1["labeled_18_indicators"]}
+        assert map1["IN2"]["score_suggested"] == 2
+        for fc in EXPECTED_FIELD_CODES:
+            assert map1[fc]["expert_review_status"] == "PENDING"
+            if fc != "IN2":
+                assert map1[fc]["score_suggested"] == 0
+                assert map1[fc]["status_flag"] == "NO_EVIDENCE"
+        assert b1["dti_ar_score"] < 15.0
+
+        # Verify Case 2 in Standalone JS
+        assert js_out["c2"]["status"] == 200
+        b2 = js_out["c2"]["body"]
+        map2 = {x["field_code"]: x for x in b2["labeled_18_indicators"]}
+        assert map2["IN2"]["score_suggested"] == 3
+        for fc in EXPECTED_FIELD_CODES:
+            assert map2[fc]["expert_review_status"] == "PENDING"
+            if fc != "IN2":
+                assert map2[fc]["score_suggested"] == 0
+                assert map2[fc]["status_flag"] == "NO_EVIDENCE"
+        assert b2["dti_ar_score"] < 15.0
+
+        # Verify Case 3 in Standalone JS
+        assert js_out["c3"]["status"] == 200
+        b3 = js_out["c3"]["body"]
+        map3 = {x["field_code"]: x for x in b3["labeled_18_indicators"]}
+        assert map3["IN2"]["score_suggested"] <= 1
+        for fc in EXPECTED_FIELD_CODES:
+            assert map3[fc]["expert_review_status"] == "PENDING"
+            if fc != "IN2":
+                assert map3[fc]["score_suggested"] == 0
+                assert map3[fc]["status_flag"] == "NO_EVIDENCE"
+        assert b3["dti_ar_score"] < 10.0
+
+        # Verify Empty Upload Rejected in Standalone JS (HTTP 400)
+        assert js_out["cEmpty"]["status"] == 400
+        assert "Bắt buộc" in js_out["cEmpty"]["body"].get("detail", "")
+
+
+def test_advisor_04_future_targets_not_scored_as_achieved():
+    """
+    Finding #4:
+    Input: "Kế hoạch chuyển đổi số (CX1) Doanh nghiệp dự kiến triển khai CRM vào năm tới, mục tiêu tăng 30% giao dịch số."
+    Verify CX1 gets ai_score == 1 (Plan/Target, NEVER 3), expert_review_status == 'PENDING',
+    and explanation notes it is a plan/target.
+    """
+    from backend import rag_llm_engine
+
+    plan_text = "Kế hoạch chuyển đổi số (CX1) Doanh nghiệp dự kiến triển khai CRM vào năm tới, mục tiêu tăng 30% giao dịch số."
+    modality = rag_llm_engine.classify_evidence_modality(plan_text)
+    assert modality["modality"] == "PLAN_ONLY"
+    assert modality["max_score"] == 1
+    assert modality["has_achieved_metric"] is False
+
+    pages = [
+        {
+            "page_no": 1,
+            "raw_text": plan_text,
+            "clean_text": plan_text,
+            "section_title": "Kế hoạch chuyển đổi số",
+            "readable": True,
+            "is_readable": True,
+            "is_ocr": False,
+            "ocr_confidence": None,
+        }
+    ]
+    res = rag_llm_engine.analyze_report_pipeline(
+        pages=pages,
+        metadata={"report_id": "CX1_PLAN_TEST", "ticker": "CX1P", "company_name": "Công ty CX1 Plan", "industry_id": "NH", "fiscal_year": 2024},
+        mode="local_builtin",
+    )
+    by_code = {x["field_code"]: x for x in res["labeled_18_indicators"]}
+    cx1 = by_code["CX1"]
+    assert cx1["ai_score"] == 1 and cx1["score_suggested"] == 1, f"Expected CX1 score 1, got {cx1['score_suggested']}"
+    assert cx1["expert_review_status"] == "PENDING"
+    rationale_lower = (cx1.get("rationale") or cx1.get("reasoning") or "").lower()
+    assert any(kw in rationale_lower for kw in ("kế hoạch", "mục tiêu", "dự kiến", "định hướng")), (
+        f"Expected plan/target explanation in rationale, got: {cx1.get('rationale')}"
+    )
+
+
+def test_advisor_05_truthful_nlp_engine_reporting():
+    """
+    Finding #5:
+    When _hf_pipeline is None, verify get_nlp_engine_info()['is_neural_phobert_loaded'] is False
+    and model_name explicitly states rule-based/keyword/BM25 mode rather than claiming
+    vinai/phobert-base-v2 checkpoint is loaded.
+    """
+    from backend import nlp_phobert_ner
+
+    pf = nlp_phobert_ner.PhoBERTFilter(checkpoint_path="")
+    assert pf._hf_pipeline is None
+    info = nlp_phobert_ner.get_nlp_engine_info(pf)
+    assert info["is_neural_phobert_loaded"] is False
+    assert info["engine_mode"] == "rule_based_keyword_bm25"
+    model_name_lower = info["model_name"].lower()
+    assert "rule-based" in model_name_lower or "bm25" in model_name_lower
+    assert "chưa nạp checkpoint" in model_name_lower
+
+
+def test_advisor_06_10_blank_and_unreadable_pdf_and_ocr_honesty():
+    """
+    Findings #6 & #10:
+    - Valid blank PDF (pymupdf.open(); doc.new_page(); doc.tobytes()) with 0 source chars ->
+      does NOT extract %PDF structure as text, marks is_readable is False / analysis_status == 'INSUFFICIENT_DATA',
+      dti_ar_score is None, verified_count == 0, and does NOT assign 18 verified zeros with 95.35% confidence.
+    - Normal text-layer PDF pages have is_ocr is False and ocr_confidence is None.
+    """
+    import os
+    import pymupdf
+    from backend import pdf_processor, rag_llm_engine
+
+    # 1. Valid blank PDF with 0 characters
+    doc_blank = pymupdf.open()
+    doc_blank.new_page(width=595, height=842)
+    blank_pdf_bytes = doc_blank.tobytes()
+    doc_blank.close()
+
+    blank_pages = pdf_processor.extract_pages_from_pdf(blank_pdf_bytes, filename="Blank_Report.pdf")
+    assert len(blank_pages) == 1
+    assert blank_pages[0]["clean_text"] == ""
+    assert "%PDF" not in blank_pages[0]["clean_text"]
+    assert blank_pages[0]["is_readable"] is False
+    assert blank_pages[0]["readable"] is False
+    assert blank_pages[0]["is_ocr"] is False
+    assert blank_pages[0]["ocr_confidence"] is None
+
+    blank_res = rag_llm_engine.analyze_report_pipeline(
+        pages=blank_pages,
+        metadata={"report_id": "BLANK_PDF_2024", "ticker": "BLK", "company_name": "Công ty PDF Trống", "industry_id": "CN", "fiscal_year": 2024},
+        mode="local_builtin",
+    )
+    assert blank_res["report_metadata"]["analysis_status"] == "INSUFFICIENT_DATA"
+    assert blank_res["report_metadata"]["is_readable"] is False
+    assert blank_res["overall_evaluation"]["dti_ar_score"] is None
+    assert blank_res["overall_evaluation"]["dti_ar_score_100"] is None
+    assert blank_res["overall_evaluation"]["verified_count"] == 0
+    assert blank_res["overall_evaluation"]["verified_fields_count"] == 0
+    assert blank_res["overall_evaluation"]["report_reliability"] == 0.0
+    assert blank_res["overall_evaluation"]["report_reliability_rate_percent"] == 0.0
+
+    for item in blank_res["labeled_18_indicators"]:
+        assert item["ai_score"] is None
+        assert item["score_suggested"] is None
+        assert item["status_flag"] == "INSUFFICIENT_DATA"
+        assert item["expert_review_status"] == "PENDING"
+        assert item["field_reliability_score"] == 0.0
+
+    # 2. Normal text-layer PDF page has is_ocr is False and ocr_confidence is None
+    font_path = next(
+        (p for p in ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/segoeui.ttf") if os.path.exists(p)),
+        None,
+    )
+    assert font_path is not None
+    doc_text = pymupdf.open()
+    p_txt = doc_text.new_page(width=595, height=842)
+    p_txt.insert_font(fontname="F0", fontfile=font_path)
+    p_txt.insert_textbox(
+        pymupdf.Rect(40, 40, 550, 780),
+        "Báo cáo thường niên năm 2024: Doanh nghiệp đã triển khai hệ thống ERP SAP S/4HANA phục vụ 500 nhân viên.",
+        fontsize=11,
+        fontname="F0",
+    )
+    text_pdf_bytes = doc_text.tobytes(deflate=True)
+    doc_text.close()
+
+    text_pages = pdf_processor.extract_pages_from_pdf(text_pdf_bytes, filename="Normal_Text.pdf")
+    assert len(text_pages) == 1
+    assert text_pages[0]["is_readable"] is True
+    assert text_pages[0]["is_ocr"] is False
+    assert text_pages[0]["ocr_confidence"] is None
+
+
+def test_advisor_07_zero_not_displayed_as_90_or_100_percent():
+    """
+    Finding #7:
+    - Verify faithfulness_score = 0.0 in SQLite is returned as 0.0 (NOT 1.0 / 100%) by database.py.
+    - Verify frontend/app.js has no `f1_score || 0.9` or `faithfulness || 1.0` fallbacks.
+    """
+    from pathlib import Path
+    import re
+    import tempfile
+    from backend import database, rag_llm_engine
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_db = str(Path(td) / "test_zero_faithfulness.sqlite")
+        database.init_db(tmp_db)
+
+        pages = [
+            {
+                "page_no": 1,
+                "raw_text": "Báo cáo tổng kết hoạt động sản xuất kinh doanh truyền thống năm 2024.",
+                "clean_text": "Báo cáo tổng kết hoạt động sản xuất kinh doanh truyền thống năm 2024.",
+                "section_title": "Báo cáo chung",
+                "readable": True,
+                "is_readable": True,
+                "is_ocr": False,
+                "ocr_confidence": None,
+            }
+        ]
+        res = rag_llm_engine.analyze_report_pipeline(
+            pages=pages,
+            metadata={"report_id": "ZERO_FAITH_2024", "ticker": "ZFT", "company_name": "Công ty Zero Faithfulness", "industry_id": "SX", "fiscal_year": 2024},
+            mode="local_builtin",
+        )
+        res["overall_evaluation"]["faithfulness_score"] = 0.0
+        res["overall_evaluation"]["faithfulness_quote_rate_percent"] = 0.0
+
+        saved = database.save_analyzed_report(result_dict=res, pages=pages, expert_scores=None, db_path=tmp_db)
+        assert saved["faithfulness_score"] == 0.0
+        assert saved["faithfulness_rate"] == 0.0
+        assert saved["overall_evaluation"]["faithfulness_score"] == 0.0
+
+        summaries = database.get_all_reports_summary(db_path=tmp_db)
+        assert len(summaries) == 1
+        assert summaries[0]["faithfulness_score"] == 0.0
+        assert summaries[0]["faithfulness_rate"] == 0.0
+
+        val = database.get_validation_metrics_from_db(db_path=tmp_db)
+        assert val["faithfulness_score"] == 0.0
+        assert val["faithfulness_score_avg"] == 0.0
+        assert val["faithfulness_rate_avg"] == 0.0
+        assert val["per_report_comparison"][0]["faithfulness_score"] == 0.0
+        assert val["per_report_comparison"][0]["faithfulness_rate"] == 0.0
+
+    # Check frontend/app.js for banned numeric OR fallbacks
+    root_dir = Path(__file__).resolve().parent.parent
+    app_js = (root_dir / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert "|| 0.9" not in app_js
+    assert "|| 1.0" not in app_js
+    assert "|| 100" not in app_js
+    assert "|| 0.85" not in app_js
+    assert re.search(r"faithfulness\w*\s*\|\|\s*1", app_js) is None
+    assert re.search(r"f1\w*\s*\|\|\s*0\.9", app_js) is None
+
+
+def test_advisor_08_09_package_includes_tests_and_preserves_expert_history():
+    """
+    Findings #8 & #9:
+    - Verify AI_Bao_Cao_Chuyen_Doi_Gui_GVHD.zip includes AI_Bao_Cao_Chuyen_Doi/tests/test_ai_bao_cao_chuyen_doi.py.
+    - Verify expert review updates record reviewer_name, reviewed_at, review_version, and review_history,
+      and re-analyzing a report preserves prior human expert reviews.
+    """
+    from pathlib import Path
+    import tempfile
+    import zipfile
+    from backend import database, rag_llm_engine
+
+    root_dir = Path(__file__).resolve().parent.parent
+    zip_path = root_dir / "AI_Bao_Cao_Chuyen_Doi_Gui_GVHD.zip"
+    assert zip_path.exists()
+    with zipfile.ZipFile(str(zip_path), "r") as zf:
+        names = zf.namelist()
+        assert any(
+            n.replace("\\", "/").endswith("AI_Bao_Cao_Chuyen_Doi/tests/test_ai_bao_cao_chuyen_doi.py")
+            for n in names
+        ), f"Expected AI_Bao_Cao_Chuyen_Doi/tests/test_ai_bao_cao_chuyen_doi.py in zip, got {[n for n in names if 'test' in n]}"
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_db = str(Path(td) / "test_review_history.sqlite")
+        database.init_db(tmp_db)
+
+        pages = [
+            {
+                "page_no": 1,
+                "raw_text": "Doanh nghiệp đã triển khai hệ thống ERP phục vụ 100 nhân viên.",
+                "clean_text": "Doanh nghiệp đã triển khai hệ thống ERP phục vụ 100 nhân viên.",
+                "section_title": "Hạ tầng số",
+                "readable": True,
+                "is_readable": True,
+                "is_ocr": False,
+                "ocr_confidence": None,
+            }
+        ]
+        meta = {
+            "report_id": "HIST_TEST_2024",
+            "ticker": "HST",
+            "company_name": "Công ty Lịch sử Thẩm định",
+            "industry_id": "CN",
+            "fiscal_year": 2024,
+        }
+        initial_res = rag_llm_engine.analyze_report_pipeline(pages=pages, metadata=meta, mode="local_builtin")
+        database.save_analyzed_report(result_dict=initial_res, pages=pages, expert_scores=None, db_path=tmp_db)
+
+        # Submit human expert review on IN2 and CX1
+        updated = database.update_expert_review(
+            report_id="HIST_TEST_2024",
+            reviews=[
+                {
+                    "field_code": "IN2",
+                    "score_final": 2,
+                    "action": "modify",
+                    "comment": "Điều chỉnh về mức 2 do mới triển khai ở khối văn phòng.",
+                },
+                {
+                    "field_code": "CX1",
+                    "score_final": 0,
+                    "action": "accept",
+                    "comment": "Đồng ý chưa có minh chứng kênh số.",
+                },
+            ],
+            reviewer_name="PGS.TS. Chuyên gia Kiểm định",
+            db_path=tmp_db,
+        )
+
+        by_code = {x["field_code"]: x for x in updated["labeled_18_indicators"]}
+        assert by_code["IN2"]["expert_score"] == 2
+        assert by_code["IN2"]["expert_review_status"] == "MODIFIED"
+        assert by_code["IN2"]["reviewer_name"] == "PGS.TS. Chuyên gia Kiểm định"
+        assert by_code["IN2"]["reviewed_at"] is not None
+        assert by_code["IN2"]["review_version"] == 1
+        assert len(by_code["IN2"]["review_history"]) >= 1
+
+        # Re-analyze the same report and verify human expert reviews are preserved
+        reanalyzed_raw = rag_llm_engine.analyze_report_pipeline(pages=pages, metadata=meta, mode="local_builtin")
+        re_saved = database.save_analyzed_report(
+            result_dict=reanalyzed_raw,
+            pages=pages,
+            expert_scores=None,
+            db_path=tmp_db,
+        )
+        by_code_re = {x["field_code"]: x for x in re_saved["labeled_18_indicators"]}
+        assert by_code_re["IN2"]["ai_score"] == 3
+        assert by_code_re["IN2"]["expert_score"] == 2
+        assert by_code_re["IN2"]["score_final"] == 2
+        assert by_code_re["IN2"]["expert_review_status"] == "MODIFIED"
+        assert by_code_re["IN2"]["reviewer_name"] == "PGS.TS. Chuyên gia Kiểm định"
+        assert by_code_re["IN2"]["review_version"] >= 1
+        assert by_code_re["CX1"]["expert_score"] == 0
+        assert by_code_re["CX1"]["expert_review_status"] == "ACCEPTED"
+        assert by_code_re["ST1"]["expert_score"] is None
+        assert by_code_re["ST1"]["expert_review_status"] == "PENDING"
+
+        full_hist = database.get_review_history("HIST_TEST_2024", db_path=tmp_db)
+        assert len(full_hist) >= 2
+
+
 class TestAIBaoCaoChuyenDoi(unittest.TestCase):
     def test_01_schema_6_pillars_and_18_indicators(self):
         test_schema_6_pillars_and_18_indicators()
@@ -882,6 +1472,30 @@ class TestAIBaoCaoChuyenDoi(unittest.TestCase):
 
     def test_12_standalone_html_offline_pdf_extractor_and_no_binary_text_leak(self):
         test_12_standalone_html_offline_pdf_extractor_and_no_binary_text_leak()
+
+    def test_advisor_01_honest_metrics_no_clamping(self):
+        test_advisor_01_honest_metrics_no_clamping()
+
+    def test_advisor_02_no_fake_expert_agreement_when_pending(self):
+        test_advisor_02_no_fake_expert_agreement_when_pending()
+
+    def test_advisor_03_standalone_and_backend_erp_counterexamples(self):
+        test_advisor_03_standalone_and_backend_erp_counterexamples()
+
+    def test_advisor_04_future_targets_not_scored_as_achieved(self):
+        test_advisor_04_future_targets_not_scored_as_achieved()
+
+    def test_advisor_05_truthful_nlp_engine_reporting(self):
+        test_advisor_05_truthful_nlp_engine_reporting()
+
+    def test_advisor_06_10_blank_and_unreadable_pdf_and_ocr_honesty(self):
+        test_advisor_06_10_blank_and_unreadable_pdf_and_ocr_honesty()
+
+    def test_advisor_07_zero_not_displayed_as_90_or_100_percent(self):
+        test_advisor_07_zero_not_displayed_as_90_or_100_percent()
+
+    def test_advisor_08_09_package_includes_tests_and_preserves_expert_history(self):
+        test_advisor_08_09_package_includes_tests_and_preserves_expert_history()
 
 
 if __name__ == "__main__":

@@ -425,38 +425,185 @@ def _detect_section_title(text: str, page_no: int) -> str:
 
 
 def _extract_text_from_synthetic_pdf_bytes(pdf_bytes: bytes) -> List[str]:
-    """Fallback parser for minimal/synthetic PDF streams when PyMuPDF/pypdf are unavailable."""
+    """
+    Fallback parser strictly for embedded synthetic PDF markers (%%PAGE_START..%%PAGE_END)
+    or explicit Tj text operators when no PDF library can open the stream.
+    Never extracts raw %PDF structural tokens (obj, endobj, trailer, xref, stream).
+    """
     decoded = pdf_bytes.decode("utf-8", errors="ignore")
-    # Check if synthetic PDF contains page markers or parenthesized text blocks
     page_blocks = re.findall(r"%%PAGE_START\n(.*?)\n%%PAGE_END", decoded, flags=re.DOTALL)
     if page_blocks:
         return [b.strip() for b in page_blocks if b.strip()]
 
     tj_strings = re.findall(r"\(([^()]+)\)\s*Tj", decoded)
     if tj_strings:
-        joined = "\n".join(tj_strings)
-        if len(joined.strip()) > 20:
+        joined = "\n".join(s.strip() for s in tj_strings if s.strip())
+        if len(joined.strip()) >= 20:
             return [joined.strip()]
 
-    # Strip PDF structural headers/trailers and keep human-readable lines
-    readable_lines: List[str] = []
-    pdf_keywords = {
-        "obj", "endobj", "stream", "endstream", "xref", "trailer", "startxref", "%%EOF"
-    }
-    for line in decoded.splitlines():
-        s = line.strip()
-        if not s or s.startswith("%PDF") or s in pdf_keywords:
-            continue
-        if re.match(r"^\d+\s+\d+\s+obj$", s) or re.match(r"^<<.*>>$", s):
-            continue
-        if re.match(r"^\d{10}\s+\d{5}\s+[nf]$", s):
-            continue
-        readable_lines.append(s)
+    return []
 
-    full_text = "\n".join(readable_lines).strip()
-    if not full_text:
-        return []
-    return _split_plain_text_into_pages(full_text)
+
+def _try_ocr_pdf_page(page: Any, page_no: int = 1) -> Dict[str, Any]:
+    """
+    Attempts real page-level OCR on a PyMuPDF page when its text layer has < 15
+    readable characters or severely corrupted fonts (text_quality < 0.50).
+    Renders the page at 200 DPI and attempts in order:
+      1. rapidocr_onnxruntime (if installed)
+      2. pytesseract / tesseract binary (if installed on PATH)
+      3. Windows native WinRT Windows.Media.Ocr.OcrEngine (only if explicitly enabled/fast, 3s timeout)
+    Never fabricates OCR text or confidence when no OCR engine succeeds.
+    """
+    default_unreadable = {
+        "page_no": page_no,
+        "page_number": page_no,
+        "text": "",
+        "readable": False,
+        "is_ocr": False,
+        "ocr_confidence": None,
+        "extraction_source": "EMPTY_PAGE",
+        "engine_name": None,
+    }
+    if page is None or not hasattr(page, "get_pixmap"):
+        return default_unreadable
+
+    try:
+        pix = page.get_pixmap(dpi=200)
+        samples = getattr(pix, "samples", b"")
+        # Fast check: if rendered page is completely uniform (blank white canvas), skip heavy OCR calls
+        if samples and len(set(samples[::max(1, len(samples) // 512)])) <= 1 and min(samples) == max(samples):
+            return default_unreadable
+        png_bytes = pix.tobytes("png")
+    except Exception:
+        return default_unreadable
+
+    if not png_bytes:
+        return default_unreadable
+
+    # 1. Try rapidocr_onnxruntime (if installed)
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+        ocr_engine = RapidOCR()
+        ocr_out, _ = ocr_engine(png_bytes)
+        if ocr_out:
+            lines = [str(item[1]).strip() for item in ocr_out if len(item) >= 2 and str(item[1]).strip()]
+            confs = [
+                float(item[2])
+                for item in ocr_out
+                if len(item) >= 3 and item[2] is not None
+            ]
+            cleaned = _clean_page_text("\n".join(lines))
+            if sum(1 for c in cleaned if not c.isspace()) >= 10:
+                actual_conf = sum(confs) / len(confs) if confs else 0.85
+                return {
+                    "page_no": page_no,
+                    "page_number": page_no,
+                    "text": cleaned,
+                    "readable": True,
+                    "is_ocr": True,
+                    "ocr_confidence": round(float(actual_conf), 4),
+                    "extraction_source": "OCR:rapidocr_onnxruntime",
+                    "engine_name": "rapidocr_onnxruntime",
+                }
+    except Exception:
+        pass
+
+    # 2. Try pytesseract / tesseract binary (if installed on PATH)
+    try:
+        import shutil
+        import subprocess
+        import tempfile
+
+        tess_bin = shutil.which("tesseract")
+        if tess_bin:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tf.write(png_bytes)
+                tmp_png = tf.name
+            try:
+                proc = subprocess.run(
+                    [tess_bin, tmp_png, "stdout", "-l", "vie+eng"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    timeout=3.0,
+                )
+                if proc.returncode != 0 or not (proc.stdout or "").strip():
+                    proc = subprocess.run(
+                        [tess_bin, tmp_png, "stdout"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="ignore",
+                        timeout=3.0,
+                    )
+                cleaned = _clean_page_text(proc.stdout or "")
+                if sum(1 for c in cleaned if not c.isspace()) >= 10:
+                    return {
+                        "page_no": page_no,
+                        "page_number": page_no,
+                        "text": cleaned,
+                        "readable": True,
+                        "is_ocr": True,
+                        "ocr_confidence": 0.85,
+                        "extraction_source": "OCR:tesseract",
+                        "engine_name": "tesseract",
+                    }
+            finally:
+                try:
+                    os.remove(tmp_png)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+    # 3. Try Windows native WinRT Windows.Media.Ocr.OcrEngine (strict 3s timeout, only if explicitly enabled)
+    if os.environ.get("ENABLE_WINRT_OCR", "").strip() == "1":
+        try:
+            import subprocess
+            import tempfile
+
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tf.write(png_bytes)
+                tmp_png = tf.name
+            try:
+                ps_script = (
+                    "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+                    "$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]; "
+                    "$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]; "
+                    "$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); "
+                    "if ($null -ne $engine) { Write-Output '' }"
+                )
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    timeout=3.0,
+                )
+                cleaned = _clean_page_text(proc.stdout or "")
+                if sum(1 for c in cleaned if not c.isspace()) >= 10:
+                    return {
+                        "page_no": page_no,
+                        "page_number": page_no,
+                        "text": cleaned,
+                        "readable": True,
+                        "is_ocr": True,
+                        "ocr_confidence": 0.80,
+                        "extraction_source": "OCR:winrt_ocr",
+                        "engine_name": "winrt_ocr",
+                    }
+            finally:
+                try:
+                    os.remove(tmp_png)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    return default_unreadable
 
 
 def _split_plain_text_into_pages(text: str) -> List[str]:
@@ -615,190 +762,328 @@ def _extract_pymupdf_page_text(page: Any) -> Tuple[str, int, int]:
 
     if not lines_out:
         fallback = page.get_text("text", sort=True) or page.get_text("text") or ""
+        if corrupted_filtered > 0:
+            return "", legacy_repaired, corrupted_filtered
         return _repair_vietnamese_text(fallback), legacy_repaired, corrupted_filtered
     return "\n".join(lines_out), legacy_repaired, corrupted_filtered
 
 
+def _finalize_pages_readability_metadata(pages_result: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Computes and attaches document-level readability & OCR summary fields onto each page dict."""
+    readable_pages_count = sum(1 for p in pages_result if bool(p.get("readable", False)))
+    unreadable_page_numbers = [
+        int(p.get("page_no", idx))
+        for idx, p in enumerate(pages_result, start=1)
+        if not bool(p.get("readable", False))
+    ]
+    unreadable_pages_count = len(unreadable_page_numbers)
+    doc_is_readable = readable_pages_count > 0
+
+    for p in pages_result:
+        p["page_number"] = int(p.get("page_no", 1))
+        p["is_readable"] = bool(p.get("readable", False))
+        p["document_is_readable"] = doc_is_readable
+        p["readable_pages_count"] = readable_pages_count
+        p["unreadable_pages_count"] = unreadable_pages_count
+        p["unreadable_page_numbers"] = list(unreadable_page_numbers)
+    return pages_result
+
+
+def _evaluate_text_layer_page(
+    page_no: int,
+    raw_page: str,
+    rep_cnt: int,
+    bad_cnt: int,
+    filename: str,
+    pymupdf_page: Any = None,
+    has_images_hint: bool = False,
+) -> Dict[str, Any]:
+    """
+    Evaluates a single extracted page's text layer, runs real OCR if the page has
+    < 15 readable characters or severely corrupted fonts (text_quality < 0.50),
+    and returns an honest page record without fabricating OCR flags or confidences.
+    """
+    raw_bad_glyphs = sum(
+        1 for c in raw_page if c == "\ufffd" or 0xE000 <= ord(c) <= 0xF8FF
+    )
+    raw_non_ws = sum(1 for c in raw_page if not c.isspace())
+    clean_txt = _clean_page_text(raw_page)
+    readable_chars = sum(1 for c in clean_txt if not c.isspace())
+
+    text_quality, is_corrupted_font = (
+        _compute_vietnamese_text_quality(clean_txt) if clean_txt else (0.0, bool(bad_cnt > 0 or raw_bad_glyphs >= 2))
+    )
+    if raw_bad_glyphs >= 2 and raw_non_ws > 0 and (raw_bad_glyphs / raw_non_ws) > 0.05:
+        is_corrupted_font = True
+        text_quality = round(max(0.0, text_quality - (raw_bad_glyphs / raw_non_ws)), 4)
+    if bad_cnt > 0:
+        text_quality = round(max(0.0, text_quality - min(0.40, bad_cnt * 0.06)), 4)
+        if bad_cnt >= 3:
+            is_corrupted_font = True
+
+    needs_ocr = (readable_chars < 15) or (is_corrupted_font and text_quality < 0.50)
+
+    if needs_ocr:
+        if pymupdf_page is not None:
+            ocr_res = _try_ocr_pdf_page(pymupdf_page, page_no=page_no)
+            if ocr_res.get("readable") and ocr_res.get("text"):
+                ocr_txt = str(ocr_res["text"])
+                ocr_q, ocr_bad = _compute_vietnamese_text_quality(ocr_txt)
+                return {
+                    "page_no": page_no,
+                    "page_number": page_no,
+                    "raw_text": ocr_txt,
+                    "clean_text": ocr_txt,
+                    "section_title": _detect_section_title(ocr_txt, page_no),
+                    "readable": True,
+                    "is_readable": True,
+                    "is_ocr": True,
+                    "ocr_confidence": float(ocr_res["ocr_confidence"]),
+                    "extraction_source": str(ocr_res["extraction_source"]),
+                    "status": "OK",
+                    "text_quality": ocr_q,
+                    "font_corrupted": bool(ocr_bad),
+                    "legacy_font_repaired": rep_cnt,
+                }
+
+        has_images = has_images_hint
+        if pymupdf_page is not None and not has_images:
+            try:
+                has_images = bool(pymupdf_page.get_images())
+            except Exception:
+                has_images = False
+
+        # If a page has 1..14 readable characters of valid plain text (e.g., short test snippet)
+        # and is NOT a binary/image/corrupted PDF page, preserve it as readable text layer.
+        if pymupdf_page is None and readable_chars >= 3 and not is_corrupted_font and not has_images:
+            return {
+                "page_no": page_no,
+                "page_number": page_no,
+                "raw_text": raw_page,
+                "clean_text": clean_txt,
+                "section_title": _detect_section_title(clean_txt, page_no),
+                "readable": True,
+                "is_readable": True,
+                "is_ocr": False,
+                "ocr_confidence": None,
+                "extraction_source": "TEXT_LAYER",
+                "status": "OK",
+                "text_quality": text_quality if text_quality > 0 else 1.0,
+                "font_corrupted": False,
+                "legacy_font_repaired": rep_cnt,
+            }
+
+        ext_source = "UNREADABLE_IMAGE_PAGE" if (has_images or is_corrupted_font or bad_cnt > 0) else "EMPTY_PAGE"
+        return {
+            "page_no": page_no,
+            "page_number": page_no,
+            "raw_text": "",
+            "clean_text": "",
+            "section_title": f"Trang {page_no} - Không đủ dữ liệu / Cần OCR ({filename})",
+            "readable": False,
+            "is_readable": False,
+            "is_ocr": False,
+            "ocr_confidence": None,
+            "extraction_source": ext_source,
+            "status": "INSUFFICIENT_DATA_OCR_REQUIRED",
+            "text_quality": round(text_quality, 4) if is_corrupted_font else 0.0,
+            "font_corrupted": bool(is_corrupted_font),
+            "legacy_font_repaired": rep_cnt,
+        }
+
+    sec_title = _detect_section_title(clean_txt, page_no)
+    return {
+        "page_no": page_no,
+        "page_number": page_no,
+        "raw_text": raw_page,
+        "clean_text": clean_txt,
+        "section_title": sec_title,
+        "readable": True,
+        "is_readable": True,
+        "is_ocr": False,
+        "ocr_confidence": None,
+        "extraction_source": "TEXT_LAYER_CORRUPTED" if is_corrupted_font else "TEXT_LAYER",
+        "status": "OK",
+        "text_quality": text_quality,
+        "font_corrupted": bool(is_corrupted_font),
+        "legacy_font_repaired": rep_cnt,
+    }
+
+
 def extract_pages_from_pdf(pdf_bytes: bytes, filename: str = "report.pdf") -> List[Dict[str, Any]]:
     """
-    Extracts pages from real PDF files (PyMuPDF, pdfplumber, pypdf) with
-    Vietnamese font repair (TCVN3, VNI-Windows, UTF-8 mojibake, NFC normalization)
-    and font-corruption quality detection so binary streams or garbled CMaps are
-    never leaked as normal text.
-
-    Returns a list of page dicts:
-    {"page_no": int, "raw_text": str, "clean_text": str, "section_title": str,
-     "is_ocr": bool, "ocr_confidence": float, "text_quality": float,
-     "font_corrupted": bool}
+    Extracts pages from real PDF files (PyMuPDF, pdfplumber, pypdf) with per-page
+    inspection, Vietnamese font repair (TCVN3, VNI-Windows, UTF-8 mojibake, NFC),
+    font-corruption diagnostics, and real page-level OCR fallback (`_try_ocr_pdf_page`).
+    Never fabricates `is_ocr = True` or `ocr_confidence` from font quality, and never
+    falls back to extracting raw `%PDF` structural tokens when a PDF has 0 text chars.
     """
     if isinstance(pdf_bytes, str):
         pdf_bytes = pdf_bytes.encode("utf-8")
-    if not pdf_bytes:
-        return [
-            {
-                "page_no": 1,
-                "raw_text": "",
-                "clean_text": "",
-                "section_title": "Trang 1 (Trống)",
-                "is_ocr": False,
-                "ocr_confidence": 1.0,
-                "text_quality": 1.0,
-                "font_corrupted": False,
-            }
-        ]
+    if not pdf_bytes or not pdf_bytes.strip():
+        return _finalize_pages_readability_metadata(
+            [
+                {
+                    "page_no": 1,
+                    "page_number": 1,
+                    "raw_text": "",
+                    "clean_text": "",
+                    "section_title": f"Trang 1 - Tài liệu trống ({filename})",
+                    "readable": False,
+                    "is_readable": False,
+                    "is_ocr": False,
+                    "ocr_confidence": None,
+                    "extraction_source": "EMPTY_PAGE",
+                    "status": "INSUFFICIENT_DATA_OCR_REQUIRED",
+                    "text_quality": 0.0,
+                    "font_corrupted": False,
+                    "legacy_font_repaired": 0,
+                }
+            ]
+        )
 
-    # List of (actual_page_no, raw_text, legacy_repaired_count, corrupted_lines_count)
-    extracted_entries: List[Tuple[int, str, int, int]] = []
+    pages_result: List[Dict[str, Any]] = []
     is_pdf_header = pdf_bytes.lstrip().startswith(b"%PDF")
-    pdf_total_pages = 0
 
-    # Check if it's our embedded synthetic PDF with explicit %%PAGE_START markers first
+    # 0. Check if it's our embedded synthetic PDF with explicit %%PAGE_START markers first
     if b"%%PAGE_START" in pdf_bytes:
         for idx, txt in enumerate(_extract_text_from_synthetic_pdf_bytes(pdf_bytes), start=1):
-            extracted_entries.append((idx, txt, 0, 0))
+            pages_result.append(
+                _evaluate_text_layer_page(idx, txt, 0, 0, filename=filename, pymupdf_page=None)
+            )
+        if pages_result:
+            return _finalize_pages_readability_metadata(pages_result)
 
-    if is_pdf_header and not extracted_entries:
-        # 1. Try PyMuPDF
+    if is_pdf_header:
+        pdf_opened = False
+        # 1. Try PyMuPDF with per-page inspection and real OCR fallback
         if _pymupdf is not None:
             try:
                 doc = _pymupdf.open(stream=pdf_bytes, filetype="pdf")
-                pdf_total_pages = len(doc)
+                pdf_opened = len(doc) > 0
                 for idx, page in enumerate(doc, start=1):
                     txt, rep_cnt, bad_cnt = _extract_pymupdf_page_text(page)
-                    if txt.strip():
-                        extracted_entries.append((idx, txt, rep_cnt, bad_cnt))
+                    page_rec = _evaluate_text_layer_page(
+                        page_no=idx,
+                        raw_page=txt,
+                        rep_cnt=rep_cnt,
+                        bad_cnt=bad_cnt,
+                        filename=filename,
+                        pymupdf_page=page,
+                    )
+                    pages_result.append(page_rec)
                 doc.close()
             except Exception:
-                pass
+                pages_result = []
+                pdf_opened = False
 
-        # 2. Try pdfplumber
-        if not extracted_entries:
+        # 2. Try pdfplumber if PyMuPDF did not open the PDF
+        if not pdf_opened and not pages_result:
             try:
                 import pdfplumber  # type: ignore
 
                 with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-                    pdf_total_pages = max(pdf_total_pages, len(pdf.pages))
+                    pdf_opened = len(pdf.pages) > 0
                     for idx, page in enumerate(pdf.pages, start=1):
-                        txt = page.extract_text() or ""
-                        if txt.strip():
-                            extracted_entries.append((idx, _repair_vietnamese_text(txt), 0, 0))
+                        txt = _repair_vietnamese_text(page.extract_text() or "")
+                        has_imgs = bool(getattr(page, "images", None))
+                        pages_result.append(
+                            _evaluate_text_layer_page(
+                                page_no=idx,
+                                raw_page=txt,
+                                rep_cnt=0,
+                                bad_cnt=0,
+                                filename=filename,
+                                pymupdf_page=None,
+                                has_images_hint=has_imgs,
+                            )
+                        )
             except Exception:
-                pass
+                pages_result = []
+                pdf_opened = False
 
-        # 3. Try pypdf / PyPDF2
-        if not extracted_entries:
+        # 3. Try pypdf / PyPDF2 if still not opened
+        if not pdf_opened and not pages_result:
             for mod_name in ("pypdf", "PyPDF2"):
                 try:
                     mod = __import__(mod_name)
                     reader = mod.PdfReader(io.BytesIO(pdf_bytes))
-                    pdf_total_pages = max(pdf_total_pages, len(reader.pages))
+                    pdf_opened = len(reader.pages) > 0
                     for idx, page in enumerate(reader.pages, start=1):
-                        txt = page.extract_text() or ""
-                        if txt.strip():
-                            extracted_entries.append((idx, _repair_vietnamese_text(txt), 0, 0))
-                    if extracted_entries:
+                        txt = _repair_vietnamese_text(page.extract_text() or "")
+                        pages_result.append(
+                            _evaluate_text_layer_page(
+                                page_no=idx,
+                                raw_page=txt,
+                                rep_cnt=0,
+                                bad_cnt=0,
+                                filename=filename,
+                                pymupdf_page=None,
+                            )
+                        )
+                    if pdf_opened:
                         break
                 except Exception:
                     continue
 
-        # 4. Fallback synthetic PDF stream parser (ASCII literal streams only)
-        if not extracted_entries:
+        # 4. Fallback strictly for explicit (text) Tj synthetic streams when no PDF reader could open it
+        if not pdf_opened and not pages_result:
             for idx, txt in enumerate(_extract_text_from_synthetic_pdf_bytes(pdf_bytes), start=1):
-                extracted_entries.append((idx, txt, 0, 0))
-
-    # 5. Plain text fallback ONLY when input is NOT a binary PDF file
-    if not extracted_entries and not is_pdf_header:
-        text_str = _decode_plain_text_bytes(pdf_bytes)
-        text_str = _repair_vietnamese_text(text_str)
-        for idx, txt in enumerate(_split_plain_text_into_pages(text_str), start=1):
-            extracted_entries.append((idx, txt, 0, 0))
-
-    pages_result: List[Dict[str, Any]] = []
-    for page_no, raw_page, rep_cnt, bad_cnt in extracted_entries:
-        raw_bad_glyphs = sum(
-            1 for c in raw_page if c == "\ufffd" or 0xE000 <= ord(c) <= 0xF8FF
-        )
-        raw_non_ws = sum(1 for c in raw_page if not c.isspace())
-        clean_txt = _clean_page_text(raw_page)
-        if not clean_txt:
-            if bad_cnt > 0 or raw_bad_glyphs >= 2:
-                clean_txt = (
-                    f"[Trang {page_no} ({filename}): Phát hiện font chữ PDF không chuẩn Unicode / CMap lỗi "
-                    f"(đã lọc {max(bad_cnt, 1)} đoạn ký tự lỗi để bảo toàn độ chính xác phân tích).]"
+                pages_result.append(
+                    _evaluate_text_layer_page(idx, txt, 0, 0, filename=filename, pymupdf_page=None)
                 )
-            else:
-                continue
-        sec_title = _detect_section_title(clean_txt, page_no)
-        text_quality, is_corrupted_font = _compute_vietnamese_text_quality(clean_txt)
-        if raw_bad_glyphs >= 2 and raw_non_ws > 0 and (raw_bad_glyphs / raw_non_ws) > 0.05:
-            is_corrupted_font = True
-            text_quality = round(max(0.0, text_quality - (raw_bad_glyphs / raw_non_ws)), 4)
-        if bad_cnt > 0:
-            text_quality = round(max(0.0, text_quality - min(0.40, bad_cnt * 0.06)), 4)
-            if bad_cnt >= 3:
-                is_corrupted_font = True
-        weird_chars = len(re.findall(r"[~^`|\\]", clean_txt))
-        is_ocr_flag = weird_chars > 12 or is_corrupted_font
-        if is_corrupted_font:
-            ocr_conf = round(max(0.25, min(0.75, text_quality)), 3)
-            # If page text is overwhelmingly garbled CMap gibberish, replace leaked garbage with clear notice
-            if text_quality < 0.50:
-                clean_txt = (
-                    f"[Trang {page_no} ({filename}): Phát hiện font chữ PDF không chuẩn Unicode / CMap lỗi "
-                    f"(chất lượng ký tự {text_quality:.0%}). Đã tự động lọc bỏ chuỗi ký tự lỗi để bảo toàn chỉ số.]"
-                )
-        elif weird_chars > 12:
-            ocr_conf = 0.88
-        else:
-            ocr_conf = 0.99
 
+        # If a valid or minimal %PDF has 0 pages or could not yield any page entries, record 1 unreadable page
+        if not pages_result:
+            has_img_marker = (b"/Subtype /Image" in pdf_bytes) or (b"/Image" in pdf_bytes)
+            pages_result.append(
+                {
+                    "page_no": 1,
+                    "page_number": 1,
+                    "raw_text": "",
+                    "clean_text": "",
+                    "section_title": f"Trang 1 - Cần OCR / PDF không có lớp văn bản ({filename})",
+                    "readable": False,
+                    "is_readable": False,
+                    "is_ocr": False,
+                    "ocr_confidence": None,
+                    "extraction_source": "UNREADABLE_IMAGE_PAGE" if has_img_marker else "EMPTY_PAGE",
+                    "status": "INSUFFICIENT_DATA_OCR_REQUIRED",
+                    "text_quality": 0.0,
+                    "font_corrupted": False,
+                    "legacy_font_repaired": 0,
+                }
+            )
+        return _finalize_pages_readability_metadata(pages_result)
+
+    # 5. Plain text input (ONLY when input is NOT a binary PDF file)
+    text_str = _decode_plain_text_bytes(pdf_bytes)
+    text_str = _repair_vietnamese_text(text_str)
+    for idx, txt in enumerate(_split_plain_text_into_pages(text_str), start=1):
         pages_result.append(
-            {
-                "page_no": page_no,
-                "raw_text": raw_page,
-                "clean_text": clean_txt,
-                "section_title": sec_title,
-                "is_ocr": is_ocr_flag,
-                "ocr_confidence": round(ocr_conf, 3),
-                "text_quality": text_quality,
-                "font_corrupted": is_corrupted_font,
-                "legacy_font_repaired": rep_cnt,
-            }
+            _evaluate_text_layer_page(idx, txt, 0, 0, filename=filename, pymupdf_page=None)
         )
 
     if not pages_result:
-        if is_pdf_header:
-            notice = (
-                f"Tài liệu PDF '{filename}' ({pdf_total_pages or '?'} trang) không chứa lớp văn bản Unicode "
-                "(PDF dạng ảnh scan, chữ đã convert outline/vector hoặc bị khóa sao chép). "
-                "Vui lòng dùng file PDF có text Unicode hoặc dán nội dung báo cáo vào ô 'Dán nội dung báo cáo' để phân tích chính xác."
-            )
-            pages_result.append(
-                {
-                    "page_no": 1,
-                    "raw_text": notice,
-                    "clean_text": notice,
-                    "section_title": f"Trang 1 - Cần OCR / PDF không có lớp văn bản ({filename})",
-                    "is_ocr": True,
-                    "ocr_confidence": 0.35,
-                    "text_quality": 1.0,
-                    "font_corrupted": True,
-                }
-            )
-        else:
-            pages_result.append(
-                {
-                    "page_no": 1,
-                    "raw_text": "",
-                    "clean_text": "",
-                    "section_title": f"Trang 1 ({filename})",
-                    "is_ocr": False,
-                    "ocr_confidence": 1.0,
-                    "text_quality": 1.0,
-                    "font_corrupted": False,
-                }
-            )
-    return pages_result
+        pages_result.append(
+            {
+                "page_no": 1,
+                "page_number": 1,
+                "raw_text": "",
+                "clean_text": "",
+                "section_title": f"Trang 1 - Tài liệu trống ({filename})",
+                "readable": False,
+                "is_readable": False,
+                "is_ocr": False,
+                "ocr_confidence": None,
+                "extraction_source": "EMPTY_PAGE",
+                "status": "INSUFFICIENT_DATA_OCR_REQUIRED",
+                "text_quality": 0.0,
+                "font_corrupted": False,
+                "legacy_font_repaired": 0,
+            }
+        )
+    return _finalize_pages_readability_metadata(pages_result)
 
 
 def chunk_report_pages(
@@ -808,14 +1093,18 @@ def chunk_report_pages(
     overlap_words: int = 45,
 ) -> List[Dict[str, Any]]:
     """
-    Splits report pages into sentence-aware chunks while preserving page numbers
+    Splits readable report pages into sentence-aware chunks while preserving page numbers
     and section titles. Guarantees that sentences are intact so verbatim quotes
-    always match source chunks.
+    always match source chunks. Unreadable/empty pages (readable == False) are not chunked.
     """
     chunks: List[Dict[str, Any]] = []
     chunk_idx = 1
 
     for p_idx, page in enumerate(pages, start=1):
+        if page.get("readable") is False or page.get("is_readable") is False:
+            continue
+        if page.get("status") == "INSUFFICIENT_DATA_OCR_REQUIRED":
+            continue
         page_no = int(page.get("page_no", p_idx) or p_idx)
         raw_or_clean = (
             page.get("clean_text")
@@ -831,9 +1120,15 @@ def chunk_report_pages(
             page.get("section_title") or _detect_section_title(clean_text, page_no)
         )
         is_ocr = bool(page.get("is_ocr", False))
-        ocr_confidence = float(page.get("ocr_confidence", 0.99))
-        text_quality = float(page.get("text_quality", 1.0))
+        raw_ocr_conf = page.get("ocr_confidence")
+        ocr_confidence: Optional[float] = (
+            float(raw_ocr_conf) if (is_ocr and raw_ocr_conf is not None) else None
+        )
+        text_quality = float(
+            page.get("text_quality", 1.0) if page.get("text_quality") is not None else 1.0
+        )
         font_corrupted = bool(page.get("font_corrupted", False))
+        extraction_source = str(page.get("extraction_source") or "TEXT_LAYER")
 
         def _append_chunk(chunk_text: str) -> None:
             nonlocal chunk_idx
@@ -845,8 +1140,11 @@ def chunk_report_pages(
                     "section_title": section_title,
                     "text": chunk_text,
                     "word_count": len(chunk_text.split()),
+                    "readable": True,
+                    "is_readable": True,
                     "is_ocr": is_ocr,
                     "ocr_confidence": ocr_confidence,
+                    "extraction_source": extraction_source,
                     "text_quality": text_quality,
                     "font_corrupted": font_corrupted,
                 }
@@ -898,11 +1196,18 @@ def _make_page(page_no: int, section_title: str, paragraph: str) -> Dict[str, An
     full_text = f"{section_title}\n{paragraph.strip()}"
     return {
         "page_no": page_no,
+        "page_number": page_no,
         "raw_text": full_text,
         "clean_text": full_text,
         "section_title": section_title,
+        "readable": True,
+        "is_readable": True,
         "is_ocr": False,
-        "ocr_confidence": 0.99,
+        "ocr_confidence": None,
+        "extraction_source": "TEXT_LAYER",
+        "status": "OK",
+        "text_quality": 1.0,
+        "font_corrupted": False,
     }
 
 

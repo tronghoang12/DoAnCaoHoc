@@ -44,17 +44,18 @@ Phần mềm **"AI Báo Cáo Chuyển Đổi"** được thiết kế và phát 
 ## 3. Cấu trúc Thư mục Dự án
 
 ```text
-├── app.py                          # Máy chủ FastAPI & RESTful API Endpoints
+├── app.py                          # Máy chủ ASGI (Starlette / FastAPI) & RESTful API Endpoints
+├── build_package.py                # Đóng gói Standalone HTML & gói zip nộp GVHD (kèm tests/)
 ├── requirements.txt                # Danh sách thư viện Python
 ├── README.md                       # Tài liệu hướng dẫn cài đặt & vận hành
 ├── backend/
 │   ├── __init__.py
 │   ├── dti_schema.py               # Khung 06 Trụ cột – 18 Chỉ báo DTI & Ma trận AHP
 │   ├── weighting_reliability.py    # Động cơ AHP-Entropy, Điểm DTI_AR & Công thức Độ tin cậy R_k
-│   ├── pdf_processor.py            # Trích xuất PDF theo trang, Chunking & 06 Báo cáo Thường niên mẫu
-│   ├── nlp_phobert_ner.py          # Tầng lọc PhoBERT & Nhận diện 04 nhóm Thực thể NER
+│   ├── pdf_processor.py            # Trích xuất PDF theo trang, OCR Fallback & 06 Báo cáo mẫu
+│   ├── nlp_phobert_ner.py          # Tầng lọc Nhiễu & Nhận diện 04 nhóm Thực thể NER + Modality
 │   ├── rag_llm_engine.py           # Hybrid RAG Retriever & Pipeline Chấm điểm 18 Nhãn
-│   └── database.py                 # Lưu trữ SQLite, HITL Review & Kiểm định Bảng 3.5
+│   └── database.py                 # Lưu trữ SQLite (reports, indicator_scores, indicator_review_history)
 ├── frontend/
 │   ├── index.html                  # Giao diện Web Tiếng Việt 04 Phân hệ
 │   ├── styles.css                  # Thiết kế giao diện trực quan
@@ -67,14 +68,28 @@ Phần mềm **"AI Báo Cáo Chuyển Đổi"** được thiết kế và phát 
 
 ---
 
-## 4. Hướng dẫn Cài đặt & Khởi chạy
+## 4. Chế độ Vận hành & Phân tách Trạng thái Kiểm chứng
+
+1. **Chế độ Máy chủ Python Backend (`python app.py`):**
+   - Thực thi đầy đủ pipeline Python (`local_builtin`, `local_ollama` qua Ollama, hoặc `online` qua OpenAI/Gemini API).
+   - Cung cấp endpoint `/api/health` báo cáo trung thực `framework` (`starlette-asgi` / `fastapi`) và trạng thái nạp mô hình NLP (`nlp_engine`).
+2. **Chế độ Standalone Offline (`AI_Bao_Cao_Chuyen_Doi_Standalone.html`):**
+   - Chạy trực tiếp trên trình duyệt không cần cài đặt Python, sử dụng bộ phân tích cục bộ JavaScript đối khớp từ khóa 18 chỉ báo và phân loại phương thức câu (`classifyEvidenceModalityJS`).
+   - Tự động hiển thị nhãn chế độ Standalone Offline và khóa tùy chọn `Ollama`/`Online API` khi không kết nối máy chủ Python.
+3. **Phân tách Trạng thái Kiểm chứng Tự động (`status_flag`) và Chuyên gia Duyệt (`expert_review_status`):**
+   - `status_flag` (Tự động): `VERIFIED`, `VERIFIED_ZERO`, `NEEDS_REVIEW`, `NO_EVIDENCE`, `INSUFFICIENT_DATA`.
+   - `expert_review_status` (Chuyên gia HITL): `PENDING` (mặc định khi mới phân tích), `ACCEPTED`, `MODIFIED`, `REJECTED`, `INDEPENDENT_GOLD`.
+
+---
+
+## 5. Hướng dẫn Cài đặt, Đóng gói & Kiểm thử
 
 ### Bước 1: Cài đặt thư viện
 ```bash
 pip install -r requirements.txt
 ```
 
-### Bước 2: Khởi chạy máy chủ Web FastAPI
+### Bước 2: Khởi chạy máy chủ Web Backend
 ```bash
 python app.py
 # Hoặc chạy với uvicorn:
@@ -82,7 +97,12 @@ uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 Sau khi khởi chạy, mở trình duyệt tại địa chỉ: **`http://127.0.0.1:8000`**
 
-### Bước 3: Chạy bộ kiểm thử tự động (Unit & Integration Tests)
+### Bước 3: Đóng gói bản Standalone HTML & Gói nộp GVHD
+```bash
+python build_package.py
+```
+
+### Bước 4: Chạy bộ kiểm thử tự động (Unit & Integration Tests)
 ```bash
 pytest -v
 ```

@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import anyio.to_thread
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
@@ -34,14 +35,31 @@ from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 import starlette.testclient
 
+_orig_anyio_run_sync = anyio.to_thread.run_sync
+
+
+async def _sandbox_safe_run_sync(func: Callable, *args: Any, **kwargs: Any) -> Any:
+    """Runs sync call via anyio threadpool if an event loop is active, else directly in-process."""
+    try:
+        return await _orig_anyio_run_sync(func, *args, **kwargs)
+    except Exception:
+        return func(*args)
+
+
+anyio.to_thread.run_sync = _sandbox_safe_run_sync  # type: ignore
+
 
 def _run_coroutine_sync(coro: Any) -> Any:
-    """Executes a coroutine synchronously in-process without creating OS loopback sockets."""
-    if not inspect.iscoroutine(coro):
+    """Executes a coroutine or awaitable synchronously in-process without creating OS loopback sockets."""
+    if inspect.iscoroutine(coro):
+        gen = coro
+    elif hasattr(coro, "__await__"):
+        gen = coro.__await__()
+    else:
         return coro
     try:
         while True:
-            coro.send(None)
+            gen.send(None)
     except StopIteration as exc:
         return exc.value
 
@@ -66,94 +84,64 @@ class _CaseInsensitiveHeaders(dict):
         return super().__contains__(str(key).lower())
 
 
-class _SyncUploadFile:
-    def __init__(self, filename: str, content_bytes: bytes, content_type: str = "application/octet-stream") -> None:
-        self.filename = filename
-        self._bytes = content_bytes
-        self.content_type = content_type
+def _encode_multipart_formdata(
+    data: Optional[Dict[str, Any]] = None,
+    files: Optional[Dict[str, Any]] = None,
+) -> Tuple[bytes, str]:
+    """Encodes form fields and uploaded files into standard RFC 7578 multipart/form-data bytes."""
+    boundary = "----AIBaoCaoChuyenDoiBoundary7MA4YWxkTrZu0gW"
+    chunks: List[bytes] = []
 
-    async def read(self) -> bytes:
-        return self._bytes
+    if isinstance(data, dict):
+        for field_name, val in data.items():
+            if val is None:
+                continue
+            val_bytes = val if isinstance(val, bytes) else str(val).encode("utf-8")
+            chunks.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"\r\n\r\n'.encode("utf-8")
+                + val_bytes
+                + b"\r\n"
+            )
 
+    if isinstance(files, dict):
+        for field_name, file_info in files.items():
+            if file_info is None:
+                continue
+            fname = "upload.bin"
+            fbytes = b""
+            ctype = "application/octet-stream"
+            if isinstance(file_info, (tuple, list)):
+                if len(file_info) >= 1 and file_info[0] is not None:
+                    fname = str(file_info[0])
+                if len(file_info) >= 2:
+                    raw = file_info[1]
+                    if hasattr(raw, "read"):
+                        r = raw.read()
+                        fbytes = r.encode("utf-8") if isinstance(r, str) else bytes(r)
+                    elif isinstance(raw, str):
+                        fbytes = raw.encode("utf-8")
+                    elif isinstance(raw, (bytes, bytearray)):
+                        fbytes = bytes(raw)
+                if len(file_info) >= 3 and file_info[2]:
+                    ctype = str(file_info[2])
+            elif hasattr(file_info, "read"):
+                r = file_info.read()
+                fbytes = r.encode("utf-8") if isinstance(r, str) else bytes(r)
+                fname = getattr(file_info, "name", "upload.bin")
+            elif isinstance(file_info, (bytes, bytearray)):
+                fbytes = bytes(file_info)
+            elif isinstance(file_info, str):
+                fbytes = file_info.encode("utf-8")
 
-class _SyncRequest:
-    def __init__(
-        self,
-        method: str,
-        path: str,
-        path_params: Dict[str, str],
-        query_params: Dict[str, str],
-        headers: _CaseInsensitiveHeaders,
-        data: Any = None,
-        files: Any = None,
-        json_body: Any = None,
-        raw_body: bytes = b"",
-    ) -> None:
-        self.method = method.upper()
-        self.path = path
-        self.path_params = path_params
-        self.query_params = query_params
-        self.headers = headers
-        self._data = data
-        self._files = files
-        self._json_body = json_body
-        self._raw_body = raw_body
+            header_part = (
+                f'--{boundary}\r\n'
+                f'Content-Disposition: form-data; name="{field_name}"; filename="{fname}"\r\n'
+                f"Content-Type: {ctype}\r\n\r\n"
+            ).encode("utf-8")
+            chunks.append(header_part + fbytes + b"\r\n")
 
-    async def json(self) -> Any:
-        if self._json_body is not None:
-            return self._json_body
-        if self._raw_body:
-            return json.loads(self._raw_body.decode("utf-8"))
-        if isinstance(self._data, (bytes, str)) and self._data:
-            s = self._data.decode("utf-8") if isinstance(self._data, bytes) else self._data
-            return json.loads(s)
-        raise ValueError("Request has no JSON payload.")
-
-    async def form(self) -> Dict[str, Any]:
-        form_dict: Dict[str, Any] = {}
-        if isinstance(self._data, dict):
-            for k, v in self._data.items():
-                form_dict[str(k)] = v
-        if isinstance(self._files, dict):
-            for field_name, file_info in self._files.items():
-                fname = "upload.bin"
-                fbytes = b""
-                ctype = "application/octet-stream"
-                if isinstance(file_info, (tuple, list)):
-                    if len(file_info) >= 1:
-                        fname = str(file_info[0])
-                    if len(file_info) >= 2:
-                        raw = file_info[1]
-                        if hasattr(raw, "read"):
-                            r = raw.read()
-                            fbytes = r.encode("utf-8") if isinstance(r, str) else bytes(r)
-                        elif isinstance(raw, str):
-                            fbytes = raw.encode("utf-8")
-                        elif isinstance(raw, (bytes, bytearray)):
-                            fbytes = bytes(raw)
-                    if len(file_info) >= 3:
-                        ctype = str(file_info[2])
-                elif hasattr(file_info, "read"):
-                    r = file_info.read()
-                    fbytes = r.encode("utf-8") if isinstance(r, str) else bytes(r)
-                    fname = getattr(file_info, "name", "upload.bin")
-                elif isinstance(file_info, (bytes, bytearray)):
-                    fbytes = bytes(file_info)
-                elif isinstance(file_info, str):
-                    fbytes = file_info.encode("utf-8")
-                form_dict[str(field_name)] = _SyncUploadFile(fname, fbytes, ctype)
-        return form_dict
-
-    async def body(self) -> bytes:
-        if self._raw_body:
-            return self._raw_body
-        if self._json_body is not None:
-            return json.dumps(self._json_body, ensure_ascii=False).encode("utf-8")
-        if isinstance(self._data, bytes):
-            return self._data
-        if isinstance(self._data, str):
-            return self._data.encode("utf-8")
-        return b""
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
 class _SyncTestResponse:
@@ -179,6 +167,127 @@ class _SyncTestResponse:
             raise RuntimeError(f"HTTP {self.status_code}: {self.text}")
 
 
+def _execute_asgi_request_sync(
+    asgi_app: Any,
+    method: str,
+    url: str,
+    *,
+    data: Any = None,
+    files: Any = None,
+    json_body: Any = None,
+    params: Any = None,
+    headers: Optional[Dict[str, str]] = None,
+    content: Any = None,
+) -> _SyncTestResponse:
+    """
+    Executes an HTTP request through the full ASGI application stack (`await asgi_app(scope, receive, send)`),
+    including all Starlette middleware (CORS, Exception, ServerError), routers, and StaticFiles mounts.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    path = urllib.parse.unquote(parsed.path or "/")
+    raw_path = (parsed.path or "/").encode("ascii", errors="ignore")
+
+    query_items = list(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+    if isinstance(params, dict):
+        for k, v in params.items():
+            if v is not None:
+                query_items.append((str(k), str(v)))
+    elif isinstance(params, (list, tuple)):
+        for k, v in params:
+            query_items.append((str(k), str(v)))
+    query_string = urllib.parse.urlencode(query_items, doseq=True).encode("utf-8")
+
+    body_bytes = b""
+    default_content_type: Optional[str] = None
+
+    if json_body is not None:
+        body_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+        default_content_type = "application/json"
+    elif files is not None or isinstance(data, dict):
+        body_bytes, default_content_type = _encode_multipart_formdata(
+            data=data if isinstance(data, dict) else None,
+            files=files if isinstance(files, dict) else None,
+        )
+    elif content is not None:
+        body_bytes = content if isinstance(content, bytes) else str(content).encode("utf-8")
+    elif isinstance(data, (bytes, bytearray)):
+        body_bytes = bytes(data)
+    elif isinstance(data, str):
+        body_bytes = data.encode("utf-8")
+
+    asgi_headers: List[Tuple[bytes, bytes]] = []
+    has_host = False
+    has_content_type = False
+    has_content_length = False
+
+    for hk, hv in (headers or {}).items():
+        lk = str(hk).lower()
+        if lk == "host":
+            has_host = True
+        elif lk == "content-type":
+            has_content_type = True
+        elif lk == "content-length":
+            has_content_length = True
+        asgi_headers.append((lk.encode("latin-1"), str(hv).encode("latin-1")))
+
+    if not has_host:
+        asgi_headers.append((b"host", b"testserver"))
+    if default_content_type and not has_content_type:
+        asgi_headers.append((b"content-type", default_content_type.encode("latin-1")))
+    if body_bytes and not has_content_length:
+        asgi_headers.append((b"content-length", str(len(body_bytes)).encode("latin-1")))
+
+    scope: Dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method.upper(),
+        "scheme": "http",
+        "path": path,
+        "raw_path": raw_path,
+        "root_path": "",
+        "query_string": query_string,
+        "headers": asgi_headers,
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+        "state": {},
+    }
+
+    body_consumed = False
+
+    async def receive() -> Dict[str, Any]:
+        nonlocal body_consumed
+        if not body_consumed:
+            body_consumed = True
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    status_code = 200
+    resp_headers: Dict[str, str] = {}
+    resp_body_chunks: List[bytes] = []
+
+    async def send(message: Dict[str, Any]) -> None:
+        nonlocal status_code
+        msg_type = message.get("type")
+        if msg_type == "http.response.start":
+            status_code = int(message.get("status", 200))
+            for k_bytes, v_bytes in message.get("headers", []):
+                k_str = k_bytes.decode("latin-1") if isinstance(k_bytes, bytes) else str(k_bytes)
+                v_str = v_bytes.decode("latin-1") if isinstance(v_bytes, bytes) else str(v_bytes)
+                resp_headers[k_str] = v_str
+        elif msg_type == "http.response.body":
+            chunk = message.get("body", b"")
+            if chunk:
+                resp_body_chunks.append(bytes(chunk))
+
+    _run_coroutine_sync(asgi_app(scope, receive, send))
+    return _SyncTestResponse(
+        status_code=status_code,
+        content=b"".join(resp_body_chunks),
+        headers=resp_headers,
+    )
+
+
 class HTTPException(Exception):
     def __init__(self, status_code: int = 400, detail: Any = "Error") -> None:
         super().__init__(str(detail))
@@ -188,8 +297,8 @@ class HTTPException(Exception):
 
 class FastAPI:
     """
-    FastAPI-compatible ASGI application backed by Starlette for uvicorn serving,
-    plus direct synchronous dispatch for sandbox-safe TestClient execution.
+    Starlette-backed ASGI application with FastAPI-compatible route decorators.
+    All requests (both uvicorn and TestClient) execute through the full Starlette ASGI middleware & routing stack.
     """
 
     def __init__(
@@ -204,8 +313,6 @@ class FastAPI:
         self.description = description
         self.version = version
         self._starlette = Starlette(lifespan=lifespan)
-        self._sync_routes: List[Tuple[re.Pattern, List[str], Callable, Any]] = []
-        self._static_mounts: List[Tuple[str, Path]] = []
 
     @property
     def routes(self):
@@ -220,9 +327,6 @@ class FastAPI:
 
     def mount(self, path: str, app: Any, name: Optional[str] = None) -> None:
         self._starlette.mount(path, app=app, name=name)
-        directory = getattr(app, "directory", None)
-        if directory:
-            self._static_mounts.append((path.rstrip("/"), Path(str(directory))))
 
     def _register_route(
         self,
@@ -230,8 +334,6 @@ class FastAPI:
         methods: List[str],
         response_class: Any = None,
     ) -> Callable:
-        pattern_str = re.sub(r"\{([a-zA-Z0-9_]+)\}", r"(?P<\1>[^/]+)", path)
-        regex = re.compile(f"^{pattern_str}$")
         upper_methods = [m.upper() for m in methods]
 
         def decorator(func: Callable) -> Callable:
@@ -267,7 +369,6 @@ class FastAPI:
             self._starlette.routes.append(
                 Route(path, endpoint=asgi_endpoint, methods=upper_methods, name=func.__name__)
             )
-            self._sync_routes.append((regex, upper_methods, func, response_class))
             return func
 
         return decorator
@@ -295,108 +396,24 @@ class FastAPI:
         headers: Optional[Dict[str, str]] = None,
         content: Any = None,
     ) -> _SyncTestResponse:
-        parsed = urllib.parse.urlsplit(url)
-        path = urllib.parse.unquote(parsed.path or "/")
-        query_params = dict(urllib.parse.parse_qsl(parsed.query))
-        if params:
-            for k, v in params.items():
-                query_params[str(k)] = str(v)
-
-        req_headers = _CaseInsensitiveHeaders(headers or {})
-        if json_body is not None and "content-type" not in req_headers:
-            req_headers["content-type"] = "application/json"
-        elif (files is not None or data is not None) and "content-type" not in req_headers:
-            req_headers["content-type"] = "multipart/form-data"
-
-        raw_bytes = b""
-        if isinstance(content, bytes):
-            raw_bytes = content
-        elif isinstance(content, str):
-            raw_bytes = content.encode("utf-8")
-
-        m_upper = method.upper()
-        for regex, allowed_methods, func, response_class in self._sync_routes:
-            m = regex.match(path)
-            if m and m_upper in allowed_methods:
-                path_params = m.groupdict()
-                sync_req = _SyncRequest(
-                    method=m_upper,
-                    path=path,
-                    path_params=path_params,
-                    query_params=query_params,
-                    headers=req_headers,
-                    data=data,
-                    files=files,
-                    json_body=json_body,
-                    raw_body=raw_bytes,
-                )
-                sig = inspect.signature(func)
-                call_kwargs: Dict[str, Any] = {}
-                for param_name in sig.parameters:
-                    if param_name == "request":
-                        call_kwargs["request"] = sync_req
-                    elif param_name in path_params:
-                        call_kwargs[param_name] = path_params[param_name]
-                    elif param_name in query_params:
-                        call_kwargs[param_name] = query_params[param_name]
-
-                try:
-                    res = _run_coroutine_sync(func(**call_kwargs))
-                except HTTPException as exc:
-                    payload = json.dumps({"detail": exc.detail}, ensure_ascii=False).encode("utf-8")
-                    return _SyncTestResponse(
-                        status_code=exc.status_code,
-                        content=payload,
-                        headers={"content-type": "application/json"},
-                    )
-
-                if isinstance(res, Response):
-                    body_bytes = getattr(res, "body", b"")
-                    if not isinstance(body_bytes, bytes):
-                        body_bytes = str(body_bytes).encode("utf-8")
-                    resp_headers = dict(res.headers.items()) if hasattr(res, "headers") else {}
-                    return _SyncTestResponse(
-                        status_code=getattr(res, "status_code", 200),
-                        content=body_bytes,
-                        headers=resp_headers,
-                    )
-                if response_class is HTMLResponse and isinstance(res, str):
-                    return _SyncTestResponse(
-                        status_code=200,
-                        content=res.encode("utf-8"),
-                        headers={"content-type": "text/html; charset=utf-8"},
-                    )
-                payload = json.dumps(res, ensure_ascii=False).encode("utf-8")
-                return _SyncTestResponse(
-                    status_code=200,
-                    content=payload,
-                    headers={"content-type": "application/json"},
-                )
-
-        # Check static mounts
-        for mount_prefix, mount_dir in self._static_mounts:
-            if path.startswith(mount_prefix + "/"):
-                rel = path[len(mount_prefix) + 1 :]
-                target_file = mount_dir / rel
-                if target_file.exists() and target_file.is_file():
-                    return _SyncTestResponse(
-                        status_code=200,
-                        content=target_file.read_bytes(),
-                        headers={"content-type": "text/plain; charset=utf-8"},
-                    )
-
-        return _SyncTestResponse(
-            status_code=404,
-            content=json.dumps({"detail": "Not Found"}).encode("utf-8"),
-            headers={"content-type": "application/json"},
+        return _execute_asgi_request_sync(
+            self,
+            method=method,
+            url=url,
+            data=data,
+            files=files,
+            json_body=json_body,
+            params=params,
+            headers=headers,
+            content=content,
         )
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         await self._starlette(scope, receive, send)
 
 
-# Patch Starlette's TestClient in-place so `with TestClient(app) as client:` works in-process
-# without creating OS sockets in the Windows sandbox.
+# Upgrade Starlette's TestClient so `with TestClient(app) as client:` executes the full ASGI app stack
+# (`await self.app(scope, receive, send)`) in-process without OS loopback sockets.
 def _tc_init(self: Any, app: Any, base_url: str = "http://testserver", **kwargs: Any) -> None:
     self.app = app
     self.base_url = base_url
@@ -424,7 +441,8 @@ def _tc_request(
     headers: Any = None,
     **kwargs: Any,
 ) -> _SyncTestResponse:
-    return self.app._dispatch_sync(
+    return _execute_asgi_request_sync(
+        self.app,
         method=method,
         url=url,
         data=data,
@@ -461,7 +479,9 @@ starlette.testclient.TestClient.post = _tc_post  # type: ignore
 starlette.testclient.TestClient.put = _tc_put  # type: ignore
 starlette.testclient.TestClient.delete = _tc_delete  # type: ignore
 
-# Register `fastapi` compatibility modules in sys.modules
+_FRAMEWORK_NAME = "starlette-asgi"
+
+# Register `fastapi` compatibility modules in sys.modules when using the Starlette ASGI layer
 fastapi_mod = types.ModuleType("fastapi")
 fastapi_mod.FastAPI = FastAPI  # type: ignore
 fastapi_mod.HTTPException = HTTPException  # type: ignore
@@ -505,6 +525,7 @@ from backend.database import (
     update_expert_review,
 )
 
+
 def _resolve_frontend_dir() -> Path:
     if getattr(sys, "frozen", False):
         meipass = getattr(sys, "_MEIPASS", None)
@@ -524,6 +545,11 @@ BASE_DIR = (
     else Path(__file__).resolve().parent
 )
 FRONTEND_DIR = _resolve_frontend_dir()
+
+EMPTY_UPLOAD_ERROR_DETAIL = (
+    "Bắt buộc phải tải lên tệp báo cáo (PDF/TXT) hoặc dán nội dung văn bản báo cáo. "
+    "Hệ thống không tự tạo dữ liệu giả định."
+)
 
 
 def _ensure_ready() -> None:
@@ -566,7 +592,7 @@ class ReviewItemModel(BaseModel):
 
 
 class ExpertReviewRequest(BaseModel):
-    reviewer_name: str = "Chuyên gia MP Transformation"
+    reviewer_name: str = "Chuyên gia đánh giá"
     reviews: List[ReviewItemModel]
 
 
@@ -583,11 +609,24 @@ async def serve_index() -> HTMLResponse:
 
 
 @app.get("/api/health")
-async def api_health() -> Dict[str, str]:
+async def api_health() -> Dict[str, Any]:
+    nlp_info: Dict[str, Any] = {}
+    try:
+        from backend.nlp_phobert_ner import get_nlp_engine_info  # type: ignore
+
+        nlp_info = get_nlp_engine_info()
+    except Exception:
+        nlp_info = {
+            "model_name": "Rule-based Keyword + BM25 + Gazetteer NER (Chưa nạp checkpoint PhoBERT)",
+            "engine_mode": "rule_based_keyword_bm25",
+            "is_neural_phobert_loaded": False,
+        }
     return {
         "status": "ok",
         "app_name": "AI Báo Cáo Chuyển Đổi",
         "version": "1.0.0",
+        "framework": _FRAMEWORK_NAME,
+        "nlp_engine": nlp_info,
     }
 
 
@@ -618,12 +657,15 @@ async def api_get_schema() -> Dict[str, Any]:
         detail = get_report_detail(s["report_id"])
         if detail:
             inds = detail.get("labeled_18_indicators", [])
-            row_scores = {
-                item["field_code"]: float(item.get("score_suggested", 0))
-                for item in inds
-                if "field_code" in item
-            }
-            if row_scores:
+            row_scores: Dict[str, float] = {}
+            for item in inds:
+                fc = item.get("field_code")
+                raw_sc = item.get("score_suggested")
+                if raw_sc is None:
+                    raw_sc = item.get("ai_score")
+                if fc and raw_sc is not None:
+                    row_scores[str(fc)] = float(raw_sc)
+            if len(row_scores) == 18:
                 score_matrix.append(row_scores)
 
     combined_weights = compute_combined_weights_18(
@@ -675,15 +717,16 @@ async def api_download_sample_pdf(report_id: str) -> Response:
     )
 
 
-@app.post("/api/analyze-sample/{report_id}")
-async def api_analyze_sample(report_id: str, request: Request) -> Dict[str, Any]:
+async def _reanalyze_report_impl(report_id: str, request: Request) -> Dict[str, Any]:
     _ensure_ready()
     from backend.pdf_processor import get_sample_report_by_id
     from backend.rag_llm_engine import analyze_report_pipeline
 
     sample = get_sample_report_by_id(report_id)
-    if not sample:
-        raise HTTPException(status_code=404, detail=f"Không tìm thấy báo cáo mẫu '{report_id}'.")
+    existing_detail = get_report_detail(report_id)
+
+    if not sample and not existing_detail:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy báo cáo '{report_id}'.")
 
     mode = request.query_params.get("mode", "local_builtin")
     api_key = request.query_params.get("api_key")
@@ -698,15 +741,28 @@ async def api_analyze_sample(report_id: str, request: Request) -> Dict[str, Any]
     except Exception:
         pass
 
-    metadata = {
-        "report_id": sample.get("report_id", report_id),
-        "ticker": sample.get("ticker", "DN"),
-        "company_name": sample.get("company_name", ""),
-        "industry_id": sample.get("industry_id", "CN"),
-        "fiscal_year": int(sample.get("fiscal_year", 2024)),
-    }
-    pages = sample.get("pages", [])
-    expert_gt = sample.get("expert_ground_truth_scores")
+    if sample:
+        metadata = {
+            "report_id": sample.get("report_id", report_id),
+            "ticker": sample.get("ticker", "DN"),
+            "company_name": sample.get("company_name", ""),
+            "industry_id": sample.get("industry_id", "CN"),
+            "fiscal_year": int(sample.get("fiscal_year", 2024)),
+        }
+        pages = sample.get("pages", [])
+        expert_gt = sample.get("expert_ground_truth_scores") if not existing_detail else None
+    else:
+        assert existing_detail is not None
+        meta_src = existing_detail.get("report_metadata", {})
+        metadata = {
+            "report_id": existing_detail.get("report_id", report_id),
+            "ticker": existing_detail.get("ticker") or meta_src.get("ticker", "DN"),
+            "company_name": existing_detail.get("company_name") or meta_src.get("company_name", ""),
+            "industry_id": existing_detail.get("industry_id") or meta_src.get("industry_id", "CN"),
+            "fiscal_year": int(existing_detail.get("fiscal_year") or meta_src.get("fiscal_year", 2024)),
+        }
+        pages = existing_detail.get("pages", [])
+        expert_gt = None
 
     llm_config = {"api_key": api_key, "model_name": model_name} if (api_key or model_name) else None
     result_dict = analyze_report_pipeline(
@@ -721,6 +777,16 @@ async def api_analyze_sample(report_id: str, request: Request) -> Dict[str, Any]
         expert_scores=expert_gt,
     )
     return saved
+
+
+@app.post("/api/analyze-sample/{report_id}")
+async def api_analyze_sample(report_id: str, request: Request) -> Dict[str, Any]:
+    return await _reanalyze_report_impl(report_id, request)
+
+
+@app.post("/api/reports/{report_id}/reanalyze")
+async def api_reanalyze_report(report_id: str, request: Request) -> Dict[str, Any]:
+    return await _reanalyze_report_impl(report_id, request)
 
 
 @app.post("/api/analyze-upload")
@@ -767,7 +833,7 @@ async def api_analyze_upload(request: Request) -> Dict[str, Any]:
                             "clean_text": txt,
                             "section_title": str(p.get("section_title") or f"Trang {idx}"),
                             "is_ocr": bool(p.get("is_ocr", False)),
-                            "ocr_confidence": float(p.get("ocr_confidence", 0.99)),
+                            "ocr_confidence": p.get("ocr_confidence"),
                         }
                     )
                 elif isinstance(p, str):
@@ -778,9 +844,11 @@ async def api_analyze_upload(request: Request) -> Dict[str, Any]:
                             "clean_text": p,
                             "section_title": f"Trang {idx}",
                             "is_ocr": False,
-                            "ocr_confidence": 0.99,
+                            "ocr_confidence": None,
                         }
                     )
+            if not any((p.get("clean_text") or p.get("raw_text") or "").strip() for p in pages):
+                raise HTTPException(status_code=400, detail=EMPTY_UPLOAD_ERROR_DETAIL)
         else:
             raw_text = str(
                 body.get("raw_text") or body.get("text") or body.get("content") or ""
@@ -788,7 +856,7 @@ async def api_analyze_upload(request: Request) -> Dict[str, Any]:
             if not raw_text.strip():
                 raise HTTPException(
                     status_code=400,
-                    detail="Vui lòng cung cấp nội dung báo cáo (`text`, `raw_text`, `pages`, hoặc tệp tải lên).",
+                    detail=EMPTY_UPLOAD_ERROR_DETAIL,
                 )
             pages = extract_pages_from_pdf(raw_text.encode("utf-8"), filename="upload.txt")
     else:
@@ -804,29 +872,29 @@ async def api_analyze_upload(request: Request) -> Dict[str, Any]:
 
         upload_file = form.get("file")
         raw_text_field = form.get("raw_text") or form.get("text") or form.get("content")
+        raw_text_str = str(raw_text_field or "").strip()
 
+        file_bytes = b""
+        filename = "report.pdf"
         if upload_file is not None and hasattr(upload_file, "read"):
             file_bytes = await upload_file.read()
             filename = getattr(upload_file, "filename", "report.pdf") or "report.pdf"
-            if not file_bytes and raw_text_field:
-                file_bytes = str(raw_text_field).encode("utf-8")
+        elif isinstance(upload_file, (bytes, bytearray)) and upload_file:
+            file_bytes = bytes(upload_file)
+            filename = "upload.txt"
+        elif isinstance(upload_file, str) and upload_file.strip():
+            file_bytes = upload_file.encode("utf-8")
+            filename = "upload.txt"
+
+        if file_bytes:
             pages = extract_pages_from_pdf(file_bytes, filename=filename)
-        elif isinstance(upload_file, (bytes, str)) and upload_file:
-            b_data = upload_file.encode("utf-8") if isinstance(upload_file, str) else upload_file
-            pages = extract_pages_from_pdf(b_data, filename="upload.txt")
-        elif raw_text_field:
-            pages = extract_pages_from_pdf(
-                str(raw_text_field).encode("utf-8"), filename="upload.txt"
-            )
+        elif raw_text_str:
+            pages = extract_pages_from_pdf(raw_text_str.encode("utf-8"), filename="upload.txt")
         else:
-            raw_body = await request.body()
-            if raw_body:
-                pages = extract_pages_from_pdf(raw_body, filename="upload.txt")
-            else:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Không tìm thấy tệp PDF/văn bản tải lên.",
-                )
+            raise HTTPException(
+                status_code=400,
+                detail=EMPTY_UPLOAD_ERROR_DETAIL,
+            )
 
     try:
         fiscal_year = int(fiscal_year_raw)
@@ -879,11 +947,11 @@ async def api_review_report(report_id: str, request: Request) -> Dict[str, Any]:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}")
 
-    reviewer_name = "Chuyên gia MP Transformation"
+    reviewer_name = "Chuyên gia đánh giá"
     reviews: List[Dict[str, Any]] = []
 
     if isinstance(body, dict):
-        reviewer_name = str(body.get("reviewer_name", reviewer_name))
+        reviewer_name = str(body.get("reviewer_name") or reviewer_name).strip() or "Chuyên gia đánh giá"
         if isinstance(body.get("reviews"), list):
             reviews = body["reviews"]
         elif "field_code" in body:
@@ -949,6 +1017,7 @@ async def api_export_csv(report_id: str) -> Response:
         "weight_combined",
         "field_reliability_score",
         "status_flag",
+        "expert_review_status",
         "page_no",
         "evidence_quote",
     ]
@@ -957,16 +1026,19 @@ async def api_export_csv(report_id: str) -> Response:
     writer.writeheader()
 
     for item in detail.get("labeled_18_indicators", []):
+        score_sugg = item.get("score_suggested")
+        score_fin = item.get("score_final")
         writer.writerow(
             {
                 "field_code": item.get("field_code", ""),
                 "pillar_code": item.get("pillar_code", ""),
                 "field_name": item.get("field_name", ""),
-                "score_suggested": item.get("score_suggested", 0),
-                "score_final": item.get("score_final", item.get("score_suggested", 0)),
+                "score_suggested": "" if score_sugg is None else score_sugg,
+                "score_final": "" if score_fin is None else score_fin,
                 "weight_combined": item.get("weight_combined", 0.0),
                 "field_reliability_score": item.get("field_reliability_score", 0.0),
                 "status_flag": item.get("status_flag", ""),
+                "expert_review_status": item.get("expert_review_status", "PENDING"),
                 "page_no": item.get("page_no") if item.get("page_no") is not None else "",
                 "evidence_quote": item.get("evidence_quote", ""),
             }

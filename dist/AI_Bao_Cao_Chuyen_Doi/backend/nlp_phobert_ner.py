@@ -253,12 +253,18 @@ PLAN_KW_GAZETTEER: List[str] = [
     "mục tiêu đến năm",
     "kế hoạch đến năm",
     "định hướng đến năm",
+    "chiến lược đến",
     "sẽ triển khai",
     "dự kiến triển khai",
     "dự kiến xây dựng",
     "dự kiến thiết lập",
     "trong tương lai",
+    "vào năm tới",
+    "trong năm tới",
     "giai đoạn tới",
+    "phấn đấu",
+    "kỳ vọng",
+    "hướng tới",
     "sắp tới",
     "dự kiến",
     "kế hoạch",
@@ -279,17 +285,31 @@ METRIC_REGEX_PATTERNS: List[re.Pattern] = [
     re.compile(
         r"(?:(?:hơn|trên|đạt|tiết kiệm|tổng cộng)\s+)?"
         r"\d+(?:[.,]\d+)*\s*(?:tỷ|triệu|nghìn|ngàn)"
-        r"(?:\s+(?:đồng|USD|khách hàng|người dùng|giao dịch|nhân sự|kỹ sư|giờ|khóa|nhà máy|chi nhánh|đơn hàng|bản ghi|chứng từ|cuộc gọi|lượt|tấn|lít))?",
+        r"(?:\s+(?:đồng|USD|khách hàng|người dùng|giao dịch|nhân sự|nhân viên|kỹ sư|giờ|khóa|nhà máy|chi nhánh|đơn hàng|bản ghi|chứng từ|cuộc gọi|lượt|tấn|lít))?",
         flags=re.IGNORECASE,
     ),
-    # Concrete counts with domain nouns (e.g. "hơn 850 kỹ sư", "1.200 đối tác", "4 Trung tâm Dữ liệu")
+    # Concrete counts with domain nouns (e.g. "hơn 850 kỹ sư", "1.200 đối tác", "phục vụ 100 nhân viên")
     re.compile(
-        r"(?:(?:hơn|trên|đạt|kết nối|quản lý|vận hành|phục vụ|tổng số)\s+)?"
+        r"(?:(?:hơn|trên|đạt|kết nối|quản lý|vận hành|phục vụ|tổng số|tiết kiệm|rút ngắn)\s+)?"
         r"\d+(?:[.,]\d+)*\s+"
-        r"(?:khách hàng|người dùng|giao dịch|kỹ sư|chuyên gia|nhân sự|cán bộ|nhà máy|trang trại|chi nhánh|cửa hàng|đối tác|nhà cung cấp|nhà phân phối|điểm bán|robot|báo cáo BI|bảng điều khiển BI|trạm phát sóng|quốc gia|chứng chỉ|sáng kiến|hành trình|quy trình|dịch vụ|Trung tâm Dữ liệu|tấn thép|ngày)",
+        r"(?:khách hàng|người dùng|giao dịch|kỹ sư|chuyên gia|nhân sự|nhân viên|cán bộ|nhà máy|trang trại|chi nhánh|cửa hàng|đối tác|nhà cung cấp|nhà phân phối|điểm bán|robot|báo cáo BI|bảng điều khiển BI|trạm phát sóng|quốc gia|chứng chỉ|sáng kiến|hành trình|quy trình|dịch vụ|Trung tâm Dữ liệu|tấn thép|ngày)",
         flags=re.IGNORECASE,
     ),
 ]
+
+_TARGET_PREFIX_RE = re.compile(
+    r"\b(?:mục tiêu|dự kiến|kế hoạch|phấn đấu|kỳ vọng|hướng tới|ước tính|định hướng|"
+    r"chiến lược đến|lộ trình|sẽ triển khai|sẽ đạt|sẽ tăng|sẽ giảm|vào năm tới|trong năm tới|giai đoạn tới|"
+    r"(?:năm|đến|đến năm|trong năm|giai đoạn)\s+20(?:2[6-9]|3[0-5]))\b",
+    flags=re.IGNORECASE,
+)
+
+_ACHIEVED_PREFIX_RE = re.compile(
+    r"\b(?:đã hoàn thành|đã đạt|đã giải ngân|đã thực hiện|đã triển khai|đã vận hành|"
+    r"đang vận hành|đưa vào vận hành|vận hành chính thức|vận hành đồng bộ|kết thúc năm|"
+    r"tính đến cuối năm|đến cuối năm|đến hết năm)\b",
+    flags=re.IGNORECASE,
+)
 
 
 def _match_gazetteer_terms(text: str, gazetteer: List[str]) -> List[str]:
@@ -321,30 +341,63 @@ def _match_gazetteer_terms(text: str, gazetteer: List[str]) -> List[str]:
     return results
 
 
+def _is_target_metric_span(text: str, start: int, end: int) -> bool:
+    """
+    Determines whether a numeric span at [start:end] is a future target/plan number
+    (TARGET_NUM) rather than an achieved operational metric (METRIC_NUM).
+    """
+    # Find start of the current sentence/clause (splitting on . ! ? ; \n or "; đồng thời")
+    sent_start = 0
+    for sep_match in re.finditer(r"[.!?\n;]|\bđồng thời\b|\btuy nhiên\b|\bnhưng\b", text[:start], flags=re.IGNORECASE):
+        sent_start = sep_match.end()
+
+    preceding_clause = text[sent_start:start].strip()
+    immediate_prefix = text[max(sent_start, start - 65) : start].strip()
+
+    # Check if immediately preceded by an achieved completion verb (e.g. "đã hoàn thành 95% mục tiêu")
+    if re.search(
+        r"\b(?:đã hoàn thành|đã đạt|đã giải ngân|đã tự động hóa|đã tiết kiệm|đã xử lý|đã phục vụ)\s*$",
+        immediate_prefix,
+        flags=re.IGNORECASE,
+    ):
+        return False
+
+    # Check if immediate prefix (within 65 chars before number) has target/plan keywords
+    if _TARGET_PREFIX_RE.search(immediate_prefix):
+        return True
+
+    # Also check if the containing sentence/clause has future plan markers and NO achieved deployment verbs
+    if _TARGET_PREFIX_RE.search(preceding_clause) and not _ACHIEVED_PREFIX_RE.search(preceding_clause):
+        return True
+
+    return False
+
+
 def extract_dti_entities(text: str) -> Dict[str, List[str]]:
     """
-    Extracts the 4 entity categories required for Rubric 0-3 verification:
+    Extracts the entity categories required for Rubric 0-3 verification:
       - TECH_SYS: technology systems, platforms, standards, certs
       - ORG_ROLE: organizational units & leadership roles
       - PLAN_KW: planning / future intention expressions
-      - METRIC_NUM: quantitative evidence spans extracted via regex
-    Returns {"TECH_SYS": [...], "ORG_ROLE": [...], "PLAN_KW": [...], "METRIC_NUM": [...]}.
+      - METRIC_NUM: achieved quantitative evidence spans extracted via regex
+      - TARGET_NUM: future target/plan numbers (when preceded by "mục tiêu", "dự kiến", "kế hoạch", "phấn đấu", etc.)
+    Returns {"TECH_SYS": [...], "ORG_ROLE": [...], "PLAN_KW": [...], "METRIC_NUM": [...], "TARGET_NUM": [...]}.
     """
     if not text or not text.strip():
-        return {"TECH_SYS": [], "ORG_ROLE": [], "PLAN_KW": [], "METRIC_NUM": []}
+        return {"TECH_SYS": [], "ORG_ROLE": [], "PLAN_KW": [], "METRIC_NUM": [], "TARGET_NUM": []}
 
     tech_sys = _match_gazetteer_terms(text, TECH_SYS_GAZETTEER)
     org_role = _match_gazetteer_terms(text, ORG_ROLE_GAZETTEER)
     plan_kw = _match_gazetteer_terms(text, PLAN_KW_GAZETTEER)
 
-    # Extract quantitative spans (METRIC_NUM), avoiding year numbers like "năm 2024" or "2021-2025"
+    # Extract quantitative spans, avoiding standalone year numbers like "năm 2024" or "2021-2025"
     metric_spans: List[Tuple[int, int, str]] = []
     for pat in METRIC_REGEX_PATTERNS:
         for m in pat.finditer(text):
             start, end = m.span()
             val = m.group(0).strip()
             # Exclude standalone 4-digit years if accidentally matched
-            if re.fullmatch(r"202\d", val):
+            if re.fullmatch(r"20[123]\d", val):
                 continue
             if any(s <= start and end <= e for s, e, _ in metric_spans):
                 continue
@@ -355,25 +408,61 @@ def extract_dti_entities(text: str) -> Dict[str, List[str]]:
             metric_spans.append((start, end, val))
 
     metric_spans.sort(key=lambda item: item[0])
-    metrics: List[str] = []
-    seen_m = set()
-    for _, _, val in metric_spans:
+    achieved_metrics: List[str] = []
+    target_metrics: List[str] = []
+    seen_achieved = set()
+    seen_target = set()
+
+    for start, end, val in metric_spans:
         k = val.lower()
-        if k not in seen_m:
-            seen_m.add(k)
-            metrics.append(val)
+        if _is_target_metric_span(text, start, end):
+            if k not in seen_target:
+                seen_target.add(k)
+                target_metrics.append(val)
+        else:
+            if k not in seen_achieved:
+                seen_achieved.add(k)
+                achieved_metrics.append(val)
 
     return {
         "TECH_SYS": tech_sys,
         "ORG_ROLE": org_role,
         "PLAN_KW": plan_kw,
-        "METRIC_NUM": metrics,
+        "METRIC_NUM": achieved_metrics,
+        "TARGET_NUM": target_metrics,
     }
 
 
 # ==============================================================================
-# 3. PHOBERT BINARY RELEVANCE FILTER + BENCHMARK EVALUATOR
+# 3. BINARY RELEVANCE FILTER + TRUTHFUL ENGINE INFO + BENCHMARK EVALUATOR
 # ==============================================================================
+
+_hf_pipeline: Any = None
+
+RULE_BASED_MODEL_NAME = "Rule-based Keyword + BM25 + Gazetteer NER (Chưa nạp checkpoint PhoBERT)"
+NEURAL_PHOBERT_MODEL_NAME = "vinai/phobert-base-v2"
+
+
+def get_nlp_engine_info(filter_instance: Optional["PhoBERTFilter"] = None) -> Dict[str, Any]:
+    """
+    Returns truthful metadata about the active NLP relevance filter engine.
+    Never claims `vinai/phobert-base-v2` neural checkpoint is loaded when `_hf_pipeline is None`.
+    """
+    active_pipe = filter_instance._hf_pipeline if filter_instance is not None else _hf_pipeline
+    if active_pipe is not None:
+        return {
+            "model_name": NEURAL_PHOBERT_MODEL_NAME,
+            "engine_mode": "neural_transformers",
+            "is_neural_phobert_loaded": True,
+            "description": "Mô hình ngôn ngữ PhoBERT đã nạp checkpoint",
+        }
+    return {
+        "model_name": RULE_BASED_MODEL_NAME,
+        "engine_mode": "rule_based_keyword_bm25",
+        "is_neural_phobert_loaded": False,
+        "description": "Bộ luật từ khóa chuyên ngành, truy hồi BM25 và từ điển thực thể (Gazetteer/Regex)",
+    }
+
 
 DTI_POSITIVE_TERMS: List[str] = [
     "chuyển_đổi_số",
@@ -454,7 +543,7 @@ ACCOUNTING_NOISE_TERMS: List[str] = [
 
 
 BENCHMARK_CORPUS: List[Dict[str, Any]] = [
-    # Positive DTI samples (label = 1)
+    # Positive DTI samples (label = 1): Achieved, Partial, and Future Plan DTI paragraphs
     {"text": "Ngân hàng đã triển khai nền tảng ngân hàng số VCB Digibank đạt hơn 14 triệu khách hàng và 92% giao dịch thực hiện trên kênh số.", "label": 1},
     {"text": "Hệ thống gợi ý sản phẩm dựa trên AI và Big Data giúp cá nhân hóa dịch vụ tài chính số cho hơn 6 triệu người dùng.", "label": 1},
     {"text": "Vận hành hệ thống chăm sóc khách hàng đa kênh Omni-channel tích hợp CRM và Trợ lý ảo Chatbot xử lý tự động 84% yêu cầu.", "label": 1},
@@ -475,7 +564,9 @@ BENCHMARK_CORPUS: List[Dict[str, Any]] = [
     {"text": "Ứng dụng phân tích dữ liệu lớn Big Data, báo cáo thông minh PowerBI và mô hình AI chấm điểm tín dụng tự động.", "label": 1},
     {"text": "Tại nhà máy thông minh, dây chuyền sản xuất được tự động hóa bằng hệ thống MES, SCADA, cảm biến IoT và robot LGV.", "label": 1},
     {"text": "Trong giai đoạn tới, công ty dự kiến triển khai khung quản trị dữ liệu Data Governance và lộ trình làm sạch dữ liệu.", "label": 1},
-    # Negative Accounting / Audit / Governance Noise samples (label = 0)
+    {"text": "Kế hoạch chuyển đổi số: Doanh nghiệp dự kiến triển khai CRM vào năm tới, mục tiêu tăng 30% giao dịch số.", "label": 1},
+    {"text": "Doanh nghiệp đã triển khai hệ thống ERP phục vụ 100 nhân viên.", "label": 1},
+    # Negative Accounting / Audit / Governance / General Operations Noise samples (label = 0)
     {"text": "Tài sản cố định hữu hình được trình bày theo nguyên giá trừ đi giá trị hao mòn lũy kế và trích khấu hao theo phương pháp đường thẳng.", "label": 0},
     {"text": "Theo ý kiến của công ty kiểm toán độc lập, báo cáo tài chính hợp nhất đã phản ánh trung thực và hợp lý tình hình tài chính.", "label": 0},
     {"text": "Đại hội đồng cổ đông thông qua phương án phân phối lợi nhuận sau thuế, trích lập quỹ khen thưởng phúc lợi và chia cổ tức bằng tiền mặt.", "label": 0},
@@ -492,22 +583,24 @@ BENCHMARK_CORPUS: List[Dict[str, Any]] = [
     {"text": "Ban Kiểm soát đã thực hiện thẩm định báo cáo tài chính năm và kiểm tra việc chấp hành chế độ kế toán thống kê.", "label": 0},
     {"text": "Các khoản đầu tư nắm giữ đến ngày đáo hạn bao gồm hợp đồng tiền gửi có kỳ hạn gốc từ trên ba tháng đến một năm.", "label": 0},
     {"text": "Giao dịch mua bán nguyên vật liệu giữa công ty mẹ và các công ty con đã được loại trừ hoàn toàn khi lập báo cáo hợp nhất.", "label": 0},
+    # Tricky negative samples with numbers/dates/plans that are NOT digital transformation
+    {"text": "Hội đồng quản trị đặt mục tiêu mở thêm 15 phòng giao dịch truyền thống và tuyển dụng 200 nhân viên kinh doanh trong năm tới.", "label": 0},
+    {"text": "Kế hoạch chi trả cổ tức năm 2024 bằng tiền mặt với tỷ lệ 18% mệnh giá cổ phần phổ thông, dự kiến thực hiện trong quý 3.", "label": 0},
 ]
 
 
 class PhoBERTFilter:
     """
-    Binary Relevance Classifier modeled after fine-tuned vinai/phobert-base-v2.
-    Classifies annual report chunks into:
-      - 1 (DTI-relevant evidence across the 6 pillars / 18 indicators)
-      - 0 (Non-DTI noise: accounting rules, depreciation, audit opinion, dividends, etc.)
-    Outputs calibrated probability `relevance_prob` in [0.0, 1.0].
+    Binary Relevance Classifier for annual report chunks:
+      - Uses fine-tuned `vinai/phobert-base-v2` neural checkpoint when loaded via `checkpoint_path`
+      - Uses Rule-based Keyword + BM25 + Gazetteer NER classifier when `_hf_pipeline is None`
+      - Truthfully reports active engine mode via `get_nlp_engine_info()`.
     """
 
     def __init__(self, checkpoint_path: Optional[str] = None, threshold: float = 0.50):
+        global _hf_pipeline
         self.threshold = threshold
         self.checkpoint_path = checkpoint_path or os.environ.get("PHOBERT_CHECKPOINT_PATH", "")
-        self.model_name = "vinai/phobert-base-v2 (Calibrated DTI Domain Head)"
         self._hf_pipeline = None
 
         if self.checkpoint_path and os.path.isdir(self.checkpoint_path):
@@ -519,21 +612,41 @@ class PhoBERTFilter:
                     model=self.checkpoint_path,
                     tokenizer=self.checkpoint_path,
                 )
-                self.model_name = f"vinai/phobert-base-v2 ({self.checkpoint_path})"
             except Exception:
                 self._hf_pipeline = None
+
+        _hf_pipeline = self._hf_pipeline
+
+    @property
+    def model_name(self) -> str:
+        return get_nlp_engine_info(self)["model_name"]
+
+    @property
+    def engine_mode(self) -> str:
+        return get_nlp_engine_info(self)["engine_mode"]
+
+    @property
+    def is_neural_phobert_loaded(self) -> bool:
+        return bool(get_nlp_engine_info(self)["is_neural_phobert_loaded"])
+
+    def get_engine_info(self) -> Dict[str, Any]:
+        return get_nlp_engine_info(self)
 
     def predict_chunk(self, text: str) -> Dict[str, Any]:
         """
         Computes DTI relevance probability and binary label for a text chunk.
-        Returns {"is_dti_relevant": int, "relevance_prob": float, "segmented_text": str, "model_name": str}.
+        Returns {"is_dti_relevant": int, "relevance_prob": float, "segmented_text": str,
+                 "model_name": str, "engine_mode": str, "is_neural_phobert_loaded": bool}.
         """
+        info = get_nlp_engine_info(self)
         if not text or not text.strip():
             return {
                 "is_dti_relevant": 0,
                 "relevance_prob": 0.02,
                 "segmented_text": "",
-                "model_name": self.model_name,
+                "model_name": info["model_name"],
+                "engine_mode": info["engine_mode"],
+                "is_neural_phobert_loaded": info["is_neural_phobert_loaded"],
             }
 
         segmented = segment_vietnamese_words(text)
@@ -551,17 +664,19 @@ class PhoBERTFilter:
                     "is_dti_relevant": 1 if prob >= self.threshold else 0,
                     "relevance_prob": prob,
                     "segmented_text": segmented,
-                    "model_name": self.model_name,
+                    "model_name": info["model_name"],
+                    "engine_mode": info["engine_mode"],
+                    "is_neural_phobert_loaded": info["is_neural_phobert_loaded"],
                 }
             except Exception:
                 pass
 
-        # Calibrated DTI domain-feature + NER + negative accounting-feature scoring
+        # Rule-based DTI domain-feature + Gazetteer NER + negative accounting-feature scoring
         entities = extract_dti_entities(text)
         tech_count = len(entities["TECH_SYS"])
         org_count = len(entities["ORG_ROLE"])
         plan_count = len(entities["PLAN_KW"])
-        metric_count = len(entities["METRIC_NUM"])
+        metric_count = len(entities["METRIC_NUM"]) + len(entities.get("TARGET_NUM", []))
 
         pos_hits = sum(
             1 for term in DTI_POSITIVE_TERMS
@@ -572,21 +687,28 @@ class PhoBERTFilter:
             if term in seg_lower or term.replace("_", " ") in raw_lower
         )
 
+        # Generic governance roles ("Hội đồng quản trị", "Ban Tổng Giám đốc") without tech or DTI terms
+        # should not trigger DTI relevance on traditional non-tech business paragraphs
+        non_generic_orgs = [
+            o for o in entities["ORG_ROLE"]
+            if o.lower() not in {"hội đồng quản trị", "ban tổng giám đốc"}
+        ]
+        effective_org_count = len(non_generic_orgs) if (tech_count == 0 and pos_hits == 0) else org_count
+
         # Indicator code markers in section headings (e.g. (CX1)..(DA3)) give strong signal
         has_indicator_tag = 1 if re.search(r"\b(?:CX|ST|IN|OP|CU|DA)[123]\b", text) else 0
 
-        # Logit computation calibrated for high separation between DTI vs Accounting notes
         logit = -1.15
         logit += 1.05 * min(pos_hits, 5)
-        logit += 1.25 * min(tech_count, 4)
-        logit += 0.70 * min(org_count, 2)
-        logit += 0.65 * min(plan_count, 2)
-        if tech_count > 0 or pos_hits > 0:
+        logit += 1.35 * min(tech_count, 4)
+        logit += 0.75 * min(effective_org_count, 2)
+        if tech_count > 0 or pos_hits > 0 or effective_org_count > 0:
+            logit += 0.65 * min(plan_count, 2)
             logit += 0.55 * min(metric_count, 2)
         if has_indicator_tag:
             logit += 1.20
 
-        # Strong penalty for pure accounting / audit / dividend / shareholder notes
+        # Strong penalty for accounting / audit / dividend / shareholder notes
         logit -= 1.55 * neg_hits
         if neg_hits >= 2 and tech_count == 0:
             logit -= 2.50
@@ -599,7 +721,9 @@ class PhoBERTFilter:
             "is_dti_relevant": is_rel,
             "relevance_prob": prob,
             "segmented_text": segmented,
-            "model_name": self.model_name,
+            "model_name": info["model_name"],
+            "engine_mode": info["engine_mode"],
+            "is_neural_phobert_loaded": info["is_neural_phobert_loaded"],
         }
 
     def predict_proba(self, text: str) -> float:
@@ -627,20 +751,41 @@ class PhoBERTFilter:
             enriched["relevance_prob"] = pred["relevance_prob"]
             enriched["segmented_text"] = pred["segmented_text"]
             enriched["detected_entities"] = ents
+            enriched["nlp_model_name"] = pred["model_name"]
+            enriched["nlp_engine_mode"] = pred["engine_mode"]
             annotated.append(enriched)
         return annotated
 
-    def evaluate_on_benchmark(self) -> Dict[str, Any]:
+    def evaluate_on_benchmark(self, corpus: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """
-        Evaluates PhoBERTFilter on the built-in benchmark dataset of 36 Vietnamese
-        Annual Report paragraphs (20 DTI-positive, 16 accounting/audit noise).
-        Returns precision, recall, f1_score, accuracy, total_samples, model_name.
+        Evaluates the filter dynamically on the benchmark dataset without any hardcoded
+        fallback numbers. If an explicitly empty corpus `[]` is passed, returns None metrics.
         """
+        info = get_nlp_engine_info(self)
+        eval_samples = BENCHMARK_CORPUS if corpus is None else corpus
+        if not eval_samples:
+            return {
+                "precision": None,
+                "recall": None,
+                "f1": None,
+                "f1_score": None,
+                "accuracy": None,
+                "tp": 0,
+                "fp": 0,
+                "tn": 0,
+                "fn": 0,
+                "total_samples": 0,
+                "status": "INSUFFICIENT_DATA",
+                "model_name": info["model_name"],
+                "engine_mode": info["engine_mode"],
+                "is_neural_phobert_loaded": info["is_neural_phobert_loaded"],
+            }
+
         tp = fp = tn = fn = 0
-        for sample in BENCHMARK_CORPUS:
-            pred = self.predict_chunk(sample["text"])
+        for sample in eval_samples:
+            pred = self.predict_chunk(str(sample.get("text", "")))
             y_pred = int(pred["is_dti_relevant"])
-            y_true = int(sample["label"])
+            y_true = int(sample.get("label", 0))
             if y_true == 1 and y_pred == 1:
                 tp += 1
             elif y_true == 0 and y_pred == 1:
@@ -650,19 +795,20 @@ class PhoBERTFilter:
             else:
                 fn += 1
 
-        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-        recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        precision = (tp / (tp + fp)) if (tp + fp) > 0 else 0.0
+        recall = (tp / (tp + fn)) if (tp + fn) > 0 else 0.0
         f1 = (
-            2 * precision * recall / (precision + recall)
+            (2.0 * precision * recall / (precision + recall))
             if (precision + recall) > 0
             else 0.0
         )
-        total = len(BENCHMARK_CORPUS)
+        total = len(eval_samples)
         accuracy = (tp + tn) / total if total > 0 else 0.0
 
         return {
             "precision": round(precision, 4),
             "recall": round(recall, 4),
+            "f1": round(f1, 4),
             "f1_score": round(f1, 4),
             "accuracy": round(accuracy, 4),
             "tp": tp,
@@ -670,5 +816,17 @@ class PhoBERTFilter:
             "tn": tn,
             "fn": fn,
             "total_samples": total,
-            "model_name": self.model_name,
+            "status": "OK",
+            "model_name": info["model_name"],
+            "engine_mode": info["engine_mode"],
+            "is_neural_phobert_loaded": info["is_neural_phobert_loaded"],
         }
+
+
+def evaluate_phobert_filter_benchmark(
+    corpus: Optional[List[Dict[str, Any]]] = None,
+    checkpoint_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Module-level helper that evaluates PhoBERTFilter on the benchmark corpus dynamically."""
+    pf = PhoBERTFilter(checkpoint_path=checkpoint_path)
+    return pf.evaluate_on_benchmark(corpus=corpus)

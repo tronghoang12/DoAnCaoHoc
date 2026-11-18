@@ -33,6 +33,7 @@ STANDALONE_ENGINE_JS = r"""
 // UTF-8 Mojibake, & Unicode NFC Normalization) so real PDFs work offline cleanly.
 // ============================================================================
 (function() {
+  window.__STANDALONE_MODE__ = true;
   const DATA = window.__STANDALONE_DATA__;
   if (!DATA) return;
 
@@ -1004,9 +1005,9 @@ STANDALONE_ENGINE_JS = r"""
       const isEncrypted = /\/Encrypt\b/.test(fullLatin1);
       const notice = isEncrypted
         ? `Tệp PDF '${fname}' được mã hóa bảo mật nên trình duyệt Standalone không thể đọc trực tiếp luồng nén. Vui lòng mở ứng dụng qua file Chay_Phan_Mem_AI_Bao_Cao_Chuyen_Doi.bat (PyMuPDF) hoặc dán văn bản báo cáo vào ô 'Dán nội dung báo cáo'.`
-        : `Tệp PDF '${fname}' sử dụng bảng mã font đồ họa tùy chỉnh / thiếu bản đồ /ToUnicode chuẩn hoặc là bản scan ảnh. Để trích xuất chính xác báo cáo PDF doanh nghiệp lớn (như FPT, VCB), vui lòng chạy ứng dụng qua Chay_Phan_Mem_AI_Bao_Cao_Chuyen_Doi.bat (dùng PyMuPDF) hoặc dán đoạn văn bản vào ô 'Dán nội dung báo cáo'.`;
+        : `Tệp PDF '${fname}' không có lớp văn bản đọc được (trang trắng, bản scan ảnh, hoặc thiếu ánh xạ /ToUnicode). Cần chạy OCR hoặc rà soát thủ công.`;
       return {
-        rawText: notice,
+        rawText: "",
         isPdf: true,
         extractedOk: false,
         fontWarning: notice,
@@ -1021,6 +1022,132 @@ STANDALONE_ENGINE_JS = r"""
     };
   }
 
+  const STANDALONE_INDICATORS_KEYWORDS = {
+    CX1: [
+      "kênh số", "bán hàng trực tuyến", "thương mại điện tử", "ứng dụng di động",
+      "mobile app", "giao dịch trực tuyến", "kênh tương tác số", "digital banking",
+      "e-commerce", "cổng thông tin khách hàng", "ngân hàng số", "siêu ứng dụng",
+      "giao dịch số", "kênh bán hàng số", "mobile banking", "internet banking", "ekyc",
+      "vcb digibank", "bidv smartbanking", "myviettel", "fpt shop online", "self-care portal",
+      "đặt hàng trực tuyến", "cổng đặt hàng b2b", "kênh bán hàng online"
+    ],
+    CX2: [
+      "cá nhân hóa", "hành vi khách hàng", "gợi ý sản phẩm", "chân dung khách hàng 360",
+      "customer 360", "thiết kế riêng", "phân khúc khách hàng", "recommendation",
+      "tài chính cá nhân hóa", "gợi ý sản phẩm tín dụng", "digiup", "scoring khách hàng",
+      "cá nhân hóa gói cước", "ai gợi ý nội dung", "customer insight", "loyalty app"
+    ],
+    CX3: [
+      "đa kênh", "omni-channel", "omnichannel", "chăm sóc khách hàng", "tổng đài thông minh",
+      "chatbot", "voicebot", "trợ lý ảo", "contact center", "omnicx", "omicx",
+      "hỗ trợ khách hàng 24/7", "phản hồi tự động", "tổng đài đa kênh", "fpt.ai", "cyberbot",
+      "tổng đài cskh"
+    ],
+    ST1: [
+      "chiến lược chuyển đổi số", "tầm nhìn số", "mục tiêu chuyển đổi số", "lộ trình chuyển đổi số",
+      "trụ cột tăng trưởng", "chuyển đổi số toàn diện", "nghị quyết chuyển đổi số",
+      "chiến lược ai-first", "chiến lược dc5", "chiến lược nhà máy thông minh"
+    ],
+    ST2: [
+      "ngân sách chuyển đổi số", "đầu tư công nghệ", "chi phí đầu tư", "vốn đầu tư",
+      "phân bổ nguồn lực", "dự án công nghệ trọng điểm", "giải ngân", "đầu tư hạ tầng số",
+      "ngân sách cntt", "ngân sách đầu tư cntt", "đầu tư r&d", "chi phí số hóa"
+    ],
+    ST3: [
+      "mô hình kinh doanh mới", "hệ sinh thái số", "kinh tế số", "doanh thu dịch vụ số",
+      "open banking", "open api", "b2b2c", "hợp tác fintech", "chuyển đổi mô hình kinh doanh",
+      "mô hình saas", "ai-as-a-service", "cloud-native", "mô hình d2c", "sàn giao dịch b2b"
+    ],
+    IN1: [
+      "điện toán đám mây", "cloud", "private cloud", "hybrid cloud", "multi-cloud",
+      "trung tâm dữ liệu", "data center", "hạ tầng mạng", "uptime tier", "ảo hóa",
+      "microservices", "kubernetes", "aws", "azure", "hyperscale data center", "gpu cloud", "hạ tầng 5g"
+    ],
+    IN2: [
+      "hệ thống quản trị lõi", "erp", "sap", "s/4hana", "oracle", "core banking",
+      "crm", "phần mềm quản trị", "hệ thống thông tin quản lý", "tích hợp hệ thống",
+      "temenos t24", "silverlake", "salesforce crm", "bss/oss", "dms quản trị phân phối"
+    ],
+    IN3: [
+      "an toàn thông tin", "bảo mật mạng", "an ninh mạng", "iso/iec 27001", "iso 27001",
+      "pci dss", "soc", "trung tâm điều hành an ninh mạng", "zero trust", "bảo vệ dữ liệu cá nhân",
+      "phòng chống tấn công mạng", "xác thực sinh trắc học", "pentest"
+    ],
+    OP1: [
+      "văn phòng điện tử", "e-office", "văn phòng không giấy tờ", "paperless",
+      "chữ ký số", "phê duyệt trực tuyến", "số hóa quy trình", "quy trình nội bộ",
+      "luồng công việc số", "workflow", "ký số toàn trình", "hồ sơ điện tử"
+    ],
+    OP2: [
+      "tự động hóa", "rpa", "robot phần mềm", "iot", "internet vạn vật",
+      "scada", "mes", "nhà máy thông minh", "smart factory", "ocr tự động",
+      "tự động hóa quy trình", "robot vận hành", "akabot", "robot agv"
+    ],
+    OP3: [
+      "quản trị rủi ro số", "chuỗi cung ứng số", "scm", "wms", "tms",
+      "cảnh báo sớm", "early warning", "truy xuất nguồn gốc", "quản lý kho thông minh",
+      "điều độ thời gian thực", "kiểm soát rủi ro tự động", "basel iii", "ews", "fraud detection"
+    ],
+    CU1: [
+      "ban chỉ đạo chuyển đổi số", "ủy ban chuyển đổi số", "khối chuyển đổi số",
+      "khối công nghệ", "giám đốc chuyển đổi số", "cdo", "cio", "cto",
+      "bộ máy chuyên trách", "trung tâm chuyển đổi số", "ban chuyển đổi số"
+    ],
+    CU2: [
+      "đào tạo kỹ năng số", "e-learning", "văn hóa số", "đổi mới sáng tạo",
+      "sáng kiến số", "agile", "scrum", "nâng cao năng lực số", "học tập trực tuyến",
+      "cuộc thi sáng kiến", "học viện số", "ikhiến", "kaizen"
+    ],
+    CU3: [
+      "môi trường làm việc số", "digital workplace", "cộng tác trực tuyến",
+      "ứng dụng nội bộ", "quản trị nhân sự số", "hrms", "hr portal",
+      "làm việc từ xa", "truyền thông nội bộ số", "giao việc trực tuyến",
+      "myfpt", "viettel family", "microsoft teams"
+    ],
+    DA1: [
+      "kho dữ liệu tập trung", "data warehouse", "edw", "hồ dữ liệu", "data lake",
+      "data lakehouse", "hợp nhất dữ liệu", "cơ sở dữ liệu tập trung", "hạ tầng dữ liệu",
+      "tích hợp dữ liệu", "data platform"
+    ],
+    DA2: [
+      "quản trị dữ liệu", "data governance", "làm sạch dữ liệu", "chuẩn hóa dữ liệu",
+      "dữ liệu chủ", "master data", "mdm", "chất lượng dữ liệu", "data quality",
+      "danh mục dữ liệu", "kiến trúc dữ liệu"
+    ],
+    DA3: [
+      "phân tích dữ liệu lớn", "big data", "trí tuệ nhân tạo", "ai", "machine learning",
+      "học máy", "business intelligence", "bi", "powerbi", "tableau", "báo cáo thông minh",
+      "dự báo nhu cầu", "ra quyết định dựa trên dữ liệu", "genai", "deep learning"
+    ],
+  };
+
+  function escapeRegexJS(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function matchKeywordWholeWordJS(lowerText, kw) {
+    if (!lowerText || !kw) return false;
+    const cleanKw = String(kw).trim().toLowerCase();
+    if (!cleanKw) return false;
+    const re = new RegExp(
+      `(?:^|[^a-zA-Z0-9\\u00C0-\\u1EF9])${escapeRegexJS(cleanKw)}(?:$|[^a-zA-Z0-9\\u00C0-\\u1EF9])`,
+      "i"
+    );
+    return re.test(lowerText);
+  }
+
+  function extractExplicitFieldCodesJS(text) {
+    if (!text) return [];
+    const re = /(?:^|[\s(\[—\-:])(CX[1-3]|ST[1-3]|IN[1-3]|OP[1-3]|CU[1-3]|DA[1-3])(?=$|[\s)\]:.,;—\-])/gi;
+    const out = [];
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const code = m[1].toUpperCase();
+      if (!out.includes(code)) out.push(code);
+    }
+    return out;
+  }
+
   function extractClientEntities(text) {
     const t = text || "";
     const techPatterns = [
@@ -1028,8 +1155,9 @@ STANDALONE_ENGINE_JS = r"""
       "Cloud", "AWS", "Azure", "Data Center", "Data Warehouse", "Data Lake", "Data Governance",
       "Big Data", "PowerBI", "BI", "AI", "GenAI", "Machine Learning", "RPA", "OCR", "API",
       "Open API", "Microservices", "MES", "SCADA", "IoT", "Digital Twin", "LMS",
-      "Blockchain", "eKYC", "Mobile Banking", "Digital Banking", "ISO 27001", "PCI DSS", "SOC", "E-learning",
-      "Microsoft Teams", "Base.vn", "FPT.AI", "akaBot", "Smart Cloud"
+      "Blockchain", "eKYC", "Mobile Banking", "Digital Banking", "ISO/IEC 27001", "ISO 27001",
+      "PCI DSS", "SOC", "E-learning", "E-Office", "Microsoft Teams", "Base.vn", "FPT.AI",
+      "akaBot", "Smart Cloud"
     ];
     const orgPatterns = [
       "Ủy ban Chuyển đổi số", "Ban chỉ đạo Chuyển đổi số", "Khối Chuyển đổi số",
@@ -1037,56 +1165,343 @@ STANDALONE_ENGINE_JS = r"""
       "Tổng Giám đốc", "CDO", "CIO", "CTO", "Giám đốc Công nghệ", "Giám đốc Chuyển đổi số"
     ];
     const planPatterns = [
-      "dự kiến", "kế hoạch", "định hướng", "mục tiêu", "lộ trình", "tầm nhìn", "sẽ triển khai", "nghiên cứu triển khai"
+      "dự kiến", "kế hoạch", "định hướng", "mục tiêu", "lộ trình", "tầm nhìn",
+      "sẽ triển khai", "nghiên cứu triển khai", "năm tới", "giai đoạn tới", "phấn đấu"
     ];
+    const lower = t.toLowerCase();
     const findMatches = (list) => {
       const out = [];
-      const lower = t.toLowerCase();
       list.forEach((kw) => {
-        if (lower.includes(kw.toLowerCase()) && !out.includes(kw)) out.push(kw);
+        if (matchKeywordWholeWordJS(lower, kw) && !out.includes(kw)) out.push(kw);
       });
       return out;
     };
-    const metricRegex = /\b\d+(?:[.,]\d+)?\s*(?:%|tỷ đồng|triệu đồng|triệu khách hàng|triệu người dùng|khách hàng|nhân sự|nhân viên|robot|nhà máy|giao dịch|năm)\b/gi;
-    const metrics = Array.from(new Set((t.match(metricRegex) || []).map((m) => m.trim())));
+
+    const metricRegex =
+      /\b\d+(?:[.,]\d+)?\s*(?:%|tỷ\s*đồng|triệu\s*đồng|triệu\s*USD|triệu\s*khách\s*hàng|triệu\s*người\s*dùng|triệu\s*lượt|khách\s*hàng|người\s*dùng|nhân\s*sự|nhân\s*viên|kỹ\s*sư|robot|nhà\s*máy|giao\s*dịch|quy\s*trình|giờ|chi\s*nhánh|đơn\s*vị|mô\s*hình|sáng\s*kiến)\b/gi;
+    const achievedMetrics = [];
+    const targetMetrics = [];
+    const targetPrefixRe =
+      /(?:mục\s+tiêu|dự\s+kiến|kế\s+hoạch|phấn\s+đấu|kỳ\s+vọng|hướng\s+tới|ước\s+tính|đặt\s+mục\s+tiêu|sẽ\s+đạt|vào\s+năm\s+tới|trong\s+năm\s+tới)/i;
+    let m;
+    while ((m = metricRegex.exec(t)) !== null) {
+      const val = m[0].trim();
+      const prefixSlice = t.slice(Math.max(0, m.index - 65), m.index);
+      const lastClause = prefixSlice.split(/[.;!?]/).pop() || prefixSlice;
+      if (targetPrefixRe.test(lastClause)) {
+        if (!targetMetrics.includes(val)) targetMetrics.push(val);
+      } else {
+        if (!achievedMetrics.includes(val)) achievedMetrics.push(val);
+      }
+    }
+
     return {
       TECH_SYS: findMatches(techPatterns),
       ORG_ROLE: findMatches(orgPatterns),
       PLAN_KW: findMatches(planPatterns),
-      METRIC_NUM: metrics,
+      METRIC_NUM: achievedMetrics,
+      TARGET_NUM: targetMetrics,
     };
   }
 
-  function analyzeCustomReportClientSide(rawText, meta, pdfDiag) {
-    const indicatorsSchema = DATA.schema.indicators_18 || [];
-    const combinedWeights = DATA.schema.combined_weights_18 || {};
-    const maturityLabels = DATA.schema.maturity_labels || {};
-
-    const normalizedAll = repairVietnameseTextJS(rawText || "", "");
-    const rawBlocks = normalizedAll.split(/(?:---\s*Trang\s*\d+\s*---|TRANG\s+\d+\s*:?)/i).map((s) => s.trim()).filter(Boolean);
-    const pageTexts = rawBlocks.length > 0 ? rawBlocks : [normalizedAll];
-    const pages = pageTexts.map((txt, idx) => {
-      const q = computeVietnameseQualityJS(txt);
+  function classifyEvidenceModalityJS(text) {
+    const clean = repairVietnameseTextJS(text || "", "").trim();
+    if (!clean) {
       return {
-        page_no: idx + 1,
-        raw_text: txt,
-        clean_text: txt,
-        section_title: `Trang ${idx + 1} - Báo cáo thường niên`,
-        is_ocr: q.isCorrupted || (pdfDiag && pdfDiag.extractedOk === false),
-        ocr_confidence: q.isCorrupted ? 0.55 : 0.99,
-        text_quality: q.quality,
-        font_corrupted: q.isCorrupted,
+        modality: "NO_EVIDENCE",
+        max_score: 0,
+        suggested_score: 0,
+        status_flag: "NO_EVIDENCE",
+        is_negated: false,
+        is_plan_only: false,
+        achieved_metrics: [],
+        target_metrics: [],
+        explanation: "Không có dữ liệu minh chứng.",
       };
-    });
+    }
+
+    const ents = extractClientEntities(clean);
+    const negationRe =
+      /(?:chưa|không)\s+(?:triển\s+khai|áp\s+dụng|thực\s+hiện|có|đầu\s+tư|xây\s+dựng|hoàn\s+thành|vận\s+hành|trang\s+bị|sử\s+dụng)/i;
+    const planRe =
+      /(?:dự\s+kiến|kế\s+hoạch|mục\s+tiêu|định\s+hướng|chiến\s+lược\s+đến|lộ\s+trình|sẽ\s+triển\s+khai|vào\s+năm\s+tới|trong\s+năm\s+tới|năm\s+tới|giai\s+đoạn\s+tới|phấn\s+đấu|kỳ\s+vọng|hướng\s+tới|(?:trong\s+năm|đến\s+năm|vào\s+năm|năm|giai\s+đoạn)\s+(?:202[6-9]|203[0-5])\b)/i;
+    const completedDeployRe =
+      /(?:đã\s+triển\s+khai|đang\s+triển\s+khai|đã\s+vận\s+hành|đưa\s+vào\s+vận\s+hành|đã\s+hoàn\s+thành|đã\s+ứng\s+dụng|đã\s+áp\s+dụng|đã\s+xây\s+dựng|đã\s+chuyển\s+đổi|đã\s+ra\s+mắt|đã\s+thành\s+lập|vận\s+hành\s+hệ\s+thống|đã\s+trang\s+bị|đã\s+ban\s+hành|đã\s+phê\s+duyệt)/i;
+
+    const hasNegation = negationRe.test(clean);
+    const hasPlan = planRe.test(clean) || ents.PLAN_KW.length > 0;
+    const hasCompletedDeploy = completedDeployRe.test(clean) && !hasNegation;
+
+    if (hasNegation) {
+      if (hasPlan) {
+        return {
+          modality: "NEGATED_PLAN",
+          max_score: 1,
+          suggested_score: 1,
+          status_flag: "VERIFIED",
+          is_negated: true,
+          is_plan_only: true,
+          achieved_metrics: [],
+          target_metrics: ents.TARGET_NUM.concat(ents.METRIC_NUM),
+          explanation:
+            "Mức 1 (Định hướng / Kế hoạch): Báo cáo xác nhận hiện chưa triển khai và mới dừng ở kế hoạch/dự kiến triển khai trong tương lai.",
+        };
+      }
+      return {
+        modality: "NEGATED",
+        max_score: 0,
+        suggested_score: 0,
+        status_flag: "VERIFIED_ZERO",
+        is_negated: true,
+        is_plan_only: false,
+        achieved_metrics: [],
+        target_metrics: [],
+        explanation:
+          "Mức 0 (Xác nhận chưa triển khai): Báo cáo xác nhận rõ doanh nghiệp chưa triển khai chỉ báo này.",
+      };
+    }
+
+    if (hasPlan && !hasCompletedDeploy) {
+      return {
+        modality: "PLAN_ONLY",
+        max_score: 1,
+        suggested_score: 1,
+        status_flag: "VERIFIED",
+        is_negated: false,
+        is_plan_only: true,
+        achieved_metrics: [],
+        target_metrics: ents.TARGET_NUM.concat(ents.METRIC_NUM),
+        explanation:
+          "Mức 1 (Định hướng / Kế hoạch): Mới ở mức kế hoạch / mục tiêu dự kiến trong tương lai (số liệu nêu trong câu là chỉ tiêu mục tiêu, chưa có minh chứng kết quả vận hành thực tế).",
+      };
+    }
+
+    const achievedMetrics = hasPlan && !hasCompletedDeploy ? [] : ents.METRIC_NUM;
+    const hasSysOrOrg = ents.TECH_SYS.length > 0 || ents.ORG_ROLE.length > 0 || hasCompletedDeploy;
+
+    if (achievedMetrics.length > 0 && hasSysOrOrg) {
+      return {
+        modality: "ACHIEVED_QUANTITATIVE",
+        max_score: 3,
+        suggested_score: 3,
+        status_flag: "VERIFIED",
+        is_negated: false,
+        is_plan_only: false,
+        achieved_metrics: achievedMetrics,
+        target_metrics: ents.TARGET_NUM,
+        explanation: `Mức 3 (Vận hành hiệu quả / Có minh chứng định lượng): Đã triển khai vận hành thực tế kèm minh chứng số liệu định lượng (${achievedMetrics.slice(0, 3).join(", ")}).`,
+      };
+    }
+
+    if (hasSysOrOrg) {
+      return {
+        modality: "DEPLOYED_PARTIAL",
+        max_score: 2,
+        suggested_score: 2,
+        status_flag: "VERIFIED",
+        is_negated: false,
+        is_plan_only: false,
+        achieved_metrics: [],
+        target_metrics: ents.TARGET_NUM,
+        explanation:
+          "Mức 2 (Đang triển khai / Vận hành từng phần): Đã triển khai hệ thống/tổ chức vào vận hành nhưng chưa công bố số liệu kết quả định lượng.",
+      };
+    }
+
+    return {
+      modality: "PLAN_ONLY",
+      max_score: 1,
+      suggested_score: 1,
+      status_flag: "VERIFIED",
+      is_negated: false,
+      is_plan_only: true,
+      achieved_metrics: [],
+      target_metrics: ents.TARGET_NUM,
+      explanation: "Mức 1 (Định hướng / Kế hoạch): Đề cập định hướng liên quan đến chuyển đổi số.",
+    };
+  }
+
+  window.classifyEvidenceModalityJS = classifyEvidenceModalityJS;
+
+  function analyzeCustomReportClientSide(rawText, meta, pdfDiag, preservedReviewsMap) {
+    const indicatorsSchema = DATA.schema.indicators_18 || [];
+    const combinedWeights = (meta && meta.weights_override) || DATA.schema.combined_weights_18 || {};
+    const maturityLabels = DATA.schema.maturity_labels || {};
+    const industryNames = DATA.schema.industries || {
+      NH: "Ngân hàng – Tài chính",
+      CN: "Công nghệ – Viễn thông",
+      SX: "Sản xuất – Bán lẻ",
+    };
+
+    const normalizedAll = repairVietnameseTextJS(rawText || "", "").trim();
+    const isUnreadable = Boolean((pdfDiag && pdfDiag.extractedOk === false) || !normalizedAll);
+
+    if (isUnreadable) {
+      const unreadableReason =
+        (pdfDiag && pdfDiag.fontWarning) ||
+        "Không đủ dữ liệu: Tài liệu trống hoặc là bản scan ảnh/lỗi font chưa trích xuất được văn bản (cần OCR hoặc rà soát thủ công).";
+      const emptyPages = [
+        {
+          page_no: 1,
+          raw_text: "",
+          clean_text: "",
+          section_title: "Trang 1 - Tài liệu chưa trích xuất được văn bản",
+          is_ocr: false,
+          ocr_confidence: null,
+          readable: false,
+          extraction_source: "UNREADABLE_OR_EMPTY_PDF",
+          status: "INSUFFICIENT_DATA_OCR_REQUIRED",
+          text_quality: 0.0,
+          font_corrupted: true,
+        },
+      ];
+      const emptyIndicators = indicatorsSchema.map((ind) => {
+        const fc = ind.field_code;
+        const wObj = combinedWeights[fc] || {
+          weight_ahp: 1 / 18,
+          weight_entropy: 1 / 18,
+          weight_combined: 1 / 18,
+        };
+        return {
+          field_code: fc,
+          pillar_code: ind.pillar_code,
+          pillar_name: ind.pillar_name,
+          field_name: ind.field_name,
+          ai_score: null,
+          score_suggested: null,
+          expert_score: null,
+          score_final: null,
+          maturity_label: "Chưa đủ dữ liệu (Cần OCR / Rà soát)",
+          weight_ahp: wObj.weight_ahp,
+          weight_entropy: wObj.weight_entropy,
+          weight_combined: wObj.weight_combined,
+          evidence_quote: "",
+          page_no: null,
+          chunk_id: null,
+          section_title: "",
+          rationale: unreadableReason,
+          reasoning: unreadableReason,
+          detected_entities: { TECH_SYS: [], ORG_ROLE: [], PLAN_KW: [], METRIC_NUM: [] },
+          retrieval_score: 0.0,
+          phobert_prob: 0.0,
+          reliability_breakdown: {
+            quote_match_score: 0.0,
+            rubric_entity_consistency: 0.0,
+            nlp_retrieval_confidence: 0.0,
+            pdf_page_quality: 0.0,
+          },
+          field_reliability_score: 0.0,
+          field_reliability_percent: 0.0,
+          status_flag: "INSUFFICIENT_DATA",
+          expert_review_status: "PENDING",
+        };
+      });
+      return {
+        report_id: meta.report_id,
+        ticker: meta.ticker,
+        company_name: meta.company_name,
+        industry_id: meta.industry_id,
+        industry_name: industryNames[meta.industry_id] || meta.industry_id,
+        fiscal_year: meta.fiscal_year,
+        analysis_status: "INSUFFICIENT_DATA",
+        dti_ar_score: null,
+        maturity_level: "Chưa đủ dữ liệu",
+        report_reliability: 0.0,
+        reliability_rate: 0.0,
+        reliability_grade: "Chưa đủ dữ liệu (INSUFFICIENT_DATA)",
+        faithfulness_rate: null,
+        verified_count: 0,
+        verified_fields_count: 0,
+        report_metadata: {
+          report_id: meta.report_id,
+          ticker: meta.ticker,
+          company_name: meta.company_name,
+          industry_id: meta.industry_id,
+          industry_name: industryNames[meta.industry_id] || meta.industry_id,
+          fiscal_year: meta.fiscal_year,
+          mode_used: "local_builtin_standalone",
+          analysis_status: "INSUFFICIENT_DATA",
+          is_readable: false,
+          total_pages: 1,
+          total_chunks: 0,
+          relevant_chunks_count: 0,
+          corrupted_pages_count: 1,
+          font_warning: unreadableReason,
+        },
+        overall_evaluation: {
+          analysis_status: "INSUFFICIENT_DATA",
+          dti_ar_score_100: null,
+          dti_ar_score_final: null,
+          maturity_level: "Chưa đủ dữ liệu",
+          pillar_scores: {},
+          report_reliability: 0.0,
+          report_reliability_rate_percent: 0.0,
+          reliability_grade: "Chưa đủ dữ liệu (INSUFFICIENT_DATA)",
+          faithfulness_quote_rate_percent: null,
+          verified_fields_count: 0,
+          verified_count: 0,
+          fields_requiring_review: indicatorsSchema.map((x) => x.field_code),
+        },
+        labeled_18_indicators: emptyIndicators,
+        filtered_chunks_preview: [],
+        pages: emptyPages,
+      };
+    }
+
+    const rawBlocks = normalizedAll
+      .split(/(?:---\s*Trang\s*\d+\s*---|TRANG\s+\d+\s*:?)/i)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const pageTexts = rawBlocks.length > 0 ? rawBlocks : [normalizedAll];
+    const pages =
+      meta && Array.isArray(meta.pages_override) && meta.pages_override.length > 0
+        ? meta.pages_override.map((p, idx) => {
+            const txt = repairVietnameseTextJS(p.clean_text || p.raw_text || "", "");
+            const q = computeVietnameseQualityJS(txt);
+            return {
+              page_no: Number(p.page_no || idx + 1),
+              raw_text: txt,
+              clean_text: txt,
+              section_title: p.section_title || `Trang ${idx + 1} - Báo cáo thường niên`,
+              is_ocr: Boolean(p.is_ocr),
+              ocr_confidence: p.ocr_confidence !== undefined ? p.ocr_confidence : null,
+              readable: !q.isCorrupted,
+              extraction_source: p.extraction_source || (q.isCorrupted ? "TEXT_LAYER_CORRUPTED" : "TEXT_LAYER"),
+              text_quality: q.quality,
+              font_corrupted: q.isCorrupted,
+            };
+          })
+        : pageTexts.map((txt, idx) => {
+            const q = computeVietnameseQualityJS(txt);
+            return {
+              page_no: idx + 1,
+              raw_text: txt,
+              clean_text: txt,
+              section_title: `Trang ${idx + 1} - Báo cáo thường niên`,
+              is_ocr: false,
+              ocr_confidence: null,
+              readable: !q.isCorrupted,
+              extraction_source: q.isCorrupted ? "TEXT_LAYER_CORRUPTED" : "TEXT_LAYER",
+              text_quality: q.quality,
+              font_corrupted: q.isCorrupted,
+            };
+          });
 
     const chunks = [];
     pages.forEach((p) => {
-      const sents = p.clean_text.split(/(?<=[.!?;\n])\s+/).map((s) => s.trim()).filter((s) => s.length > 15);
+      const rawSents = p.clean_text
+        .split(/(?<=[.!?;\n])\s+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 8);
+      const sents = rawSents.length > 0 ? rawSents : [p.clean_text.trim()].filter(Boolean);
       sents.forEach((s) => {
         const ents = extractClientEntities(s);
+        const explicitCodes = extractExplicitFieldCodesJS(s);
         const q = computeVietnameseQualityJS(s);
-        const hasDti = ents.TECH_SYS.length + ents.ORG_ROLE.length + ents.METRIC_NUM.length > 0 ||
-          /chuyển đổi số|số hóa|công nghệ|dữ liệu|đám mây|an toàn thông tin|khách hàng số|tự động hóa|trí tuệ nhân tạo/i.test(s);
+        const hasDti =
+          explicitCodes.length > 0 ||
+          ents.TECH_SYS.length + ents.ORG_ROLE.length + ents.METRIC_NUM.length + ents.PLAN_KW.length > 0 ||
+          /chuyển đổi số|số hóa|công nghệ|dữ liệu|đám mây|an toàn thông tin|khách hàng số|tự động hóa|trí tuệ nhân tạo|ngân hàng số|thương mại điện tử|văn phòng điện tử/i.test(s);
         chunks.push({
           chunk_id: `${meta.report_id}_c${String(chunks.length + 1).padStart(4, "0")}`,
           report_id: meta.report_id,
@@ -1095,9 +1510,15 @@ STANDALONE_ENGINE_JS = r"""
           text: s,
           word_count: s.split(/\s+/).length,
           is_dti_relevant: hasDti ? 1 : 0,
-          phobert_prob: hasDti ? 0.94 : 0.18,
-          relevance_prob: hasDti ? 0.94 : 0.18,
-          detected_entities: ents,
+          phobert_prob: hasDti ? 0.88 : 0.14,
+          relevance_prob: hasDti ? 0.88 : 0.14,
+          detected_entities: {
+            TECH_SYS: ents.TECH_SYS,
+            ORG_ROLE: ents.ORG_ROLE,
+            PLAN_KW: ents.PLAN_KW,
+            METRIC_NUM: ents.METRIC_NUM,
+          },
+          explicit_codes: explicitCodes,
           text_quality: q.quality,
           font_corrupted: q.isCorrupted,
         });
@@ -1106,33 +1527,61 @@ STANDALONE_ENGINE_JS = r"""
 
     const labeled18 = indicatorsSchema.map((ind) => {
       const fc = ind.field_code;
-      const kws = [].concat(ind.keywords_common || [], (ind.keywords_by_industry || {})[meta.industry_id] || []);
+      const schemaKws = [].concat(
+        ind.keywords_common || [],
+        (ind.keywords_by_industry || {})[meta.industry_id] || [],
+        STANDALONE_INDICATORS_KEYWORDS[fc] || []
+      );
+      const uniqueKws = Array.from(new Set(schemaKws.map((k) => String(k).trim().toLowerCase()).filter(Boolean)));
+
       let bestChunk = null;
-      let bestScore = -1;
+      let bestHits = 0;
+
       chunks.forEach((ch) => {
         if (!ch.is_dti_relevant || ch.font_corrupted) return;
         const lower = ch.text.toLowerCase();
+        const explicitCodes = ch.explicit_codes || [];
+
+        // If the sentence explicitly tags specific indicator code(s) like "(CX1)", only match those tagged indicators
+        if (explicitCodes.length > 0 && !explicitCodes.includes(fc)) {
+          return;
+        }
+
         let hits = 0;
-        kws.forEach((k) => {
-          if (lower.includes(String(k).toLowerCase())) hits += 1;
+        if (explicitCodes.includes(fc)) {
+          hits += 3;
+        }
+        uniqueKws.forEach((kw) => {
+          if (matchKeywordWholeWordJS(lower, kw)) {
+            hits += kw.includes(" ") ? 1.5 : 1.0;
+          }
         });
-        const entBoost = (ch.detected_entities.TECH_SYS.length * 0.25) + (ch.detected_entities.METRIC_NUM.length * 0.25);
-        const total = hits + entBoost;
-        if (total > bestScore) {
-          bestScore = total;
+
+        // Strict indicator-specific matching: require at least 1 indicator-specific keyword/code hit!
+        if (hits > bestHits) {
+          bestHits = hits;
           bestChunk = ch;
         }
       });
 
-      const wObj = combinedWeights[fc] || { weight_ahp: 1/18, weight_entropy: 1/18, weight_combined: 1/18 };
-      if (!bestChunk || bestScore <= 0.1) {
-        return {
+      const wObj = combinedWeights[fc] || {
+        weight_ahp: 1 / 18,
+        weight_entropy: 1 / 18,
+        weight_combined: 1 / 18,
+      };
+      const preserved = preservedReviewsMap && preservedReviewsMap[fc] ? preservedReviewsMap[fc] : null;
+
+      if (!bestChunk || bestHits < 1.0) {
+        const noEvRel = 0.32;
+        const baseNoEv = {
           field_code: fc,
           pillar_code: ind.pillar_code,
           pillar_name: ind.pillar_name,
           field_name: ind.field_name,
+          ai_score: 0,
           score_suggested: 0,
-          score_final: 0,
+          expert_score: preserved ? preserved.expert_score : null,
+          score_final: preserved ? preserved.score_final : null,
           maturity_label: maturityLabels["0"] || "Mức 0 - Chưa đề cập",
           weight_ahp: wObj.weight_ahp,
           weight_entropy: wObj.weight_entropy,
@@ -1141,36 +1590,51 @@ STANDALONE_ENGINE_JS = r"""
           page_no: null,
           chunk_id: null,
           section_title: "",
-          rationale: "Không phát hiện đoạn văn đề cập trực tiếp trong văn bản tải lên.",
+          rationale: `Không phát hiện đoạn văn bản nào trong báo cáo đề cập đến chỉ báo ${fc} (${ind.field_name}).`,
+          reasoning: `Không phát hiện đoạn văn bản nào trong báo cáo đề cập đến chỉ báo ${fc} (${ind.field_name}).`,
           detected_entities: { TECH_SYS: [], ORG_ROLE: [], PLAN_KW: [], METRIC_NUM: [] },
           retrieval_score: 0.0,
-          phobert_prob: 0.15,
+          phobert_prob: 0.08,
           reliability_breakdown: {
-            quote_match_score: 1.0,
-            rubric_entity_consistency: 1.0,
-            nlp_retrieval_confidence: 0.85,
-            pdf_page_quality: 1.0,
+            quote_match_score: 0.0,
+            rubric_entity_consistency: 0.5,
+            nlp_retrieval_confidence: 0.16,
+            pdf_page_quality: 0.9,
           },
-          field_reliability_score: 0.9625,
+          field_reliability_score: noEvRel,
+          field_reliability_percent: Number((noEvRel * 100).toFixed(2)),
           status_flag: "NO_EVIDENCE",
-          expert_review_status: "VERIFIED",
+          expert_review_status: preserved ? preserved.expert_review_status : "PENDING",
         };
+        if (preserved) {
+          baseNoEv.reviewer_name = preserved.reviewer_name;
+          baseNoEv.reviewed_by = preserved.reviewed_by || preserved.reviewer_name;
+          baseNoEv.reviewed_at = preserved.reviewed_at;
+          baseNoEv.review_version = preserved.review_version;
+          baseNoEv.review_history = preserved.review_history || [];
+        }
+        return baseNoEv;
       }
 
-      const ents = bestChunk.detected_entities;
-      let score = 1;
-      if (ents.METRIC_NUM.length > 0 && (ents.TECH_SYS.length > 0 || ents.ORG_ROLE.length > 0)) {
-        score = 3;
-      } else if (ents.TECH_SYS.length > 0 || ents.ORG_ROLE.length > 0) {
-        score = 2;
-      }
-      return {
+      const modalityInfo = classifyEvidenceModalityJS(bestChunk.text);
+      const score = modalityInfo.suggested_score;
+      const statusFlag = modalityInfo.status_flag || "VERIFIED";
+      const retSim = Number(Math.min(0.95, 0.55 + Math.min(0.4, bestHits * 0.12)).toFixed(4));
+      const nlpConf = Number(((retSim + bestChunk.phobert_prob) / 2).toFixed(4));
+      const pdfQual = Number((bestChunk.text_quality || 0.95).toFixed(4));
+      const vQuote = 1.0;
+      const vRule = 1.0;
+      const fieldRel = Number((0.35 * vQuote + 0.25 * vRule + 0.25 * nlpConf + 0.15 * pdfQual).toFixed(4));
+
+      const itemOut = {
         field_code: fc,
         pillar_code: ind.pillar_code,
         pillar_name: ind.pillar_name,
         field_name: ind.field_name,
+        ai_score: score,
         score_suggested: score,
-        score_final: score,
+        expert_score: preserved ? preserved.expert_score : null,
+        score_final: preserved ? preserved.score_final : null,
         maturity_label: maturityLabels[String(score)] || `Mức ${score}`,
         weight_ahp: wObj.weight_ahp,
         weight_entropy: wObj.weight_entropy,
@@ -1179,38 +1643,117 @@ STANDALONE_ENGINE_JS = r"""
         page_no: bestChunk.page_no,
         chunk_id: bestChunk.chunk_id,
         section_title: bestChunk.section_title,
-        rationale: `Phát hiện dẫn chứng tại Trang ${bestChunk.page_no} với thực thể công nghệ/định lượng khớp Rubric Mức ${score}.`,
-        detected_entities: ents,
-        retrieval_score: 0.92,
-        phobert_prob: 0.95,
-        reliability_breakdown: {
-          quote_match_score: 1.0,
-          rubric_entity_consistency: 1.0,
-          nlp_retrieval_confidence: 0.935,
-          pdf_page_quality: 0.99,
+        rationale: modalityInfo.explanation,
+        reasoning: modalityInfo.explanation,
+        modality: modalityInfo.modality,
+        detected_entities: {
+          TECH_SYS: bestChunk.detected_entities.TECH_SYS,
+          ORG_ROLE: bestChunk.detected_entities.ORG_ROLE,
+          PLAN_KW: bestChunk.detected_entities.PLAN_KW,
+          METRIC_NUM: modalityInfo.achieved_metrics,
         },
-        field_reliability_score: 0.982,
-        status_flag: "VERIFIED",
-        expert_review_status: "VERIFIED",
+        retrieval_score: retSim,
+        phobert_prob: bestChunk.phobert_prob,
+        reliability_breakdown: {
+          quote_match_score: vQuote,
+          rubric_entity_consistency: vRule,
+          nlp_retrieval_confidence: nlpConf,
+          pdf_page_quality: pdfQual,
+        },
+        field_reliability_score: fieldRel,
+        field_reliability_percent: Number((fieldRel * 100).toFixed(2)),
+        status_flag: statusFlag,
+        expert_review_status: preserved ? preserved.expert_review_status : "PENDING",
       };
+      if (preserved) {
+        itemOut.reviewer_name = preserved.reviewer_name;
+        itemOut.reviewed_by = preserved.reviewed_by || preserved.reviewer_name;
+        itemOut.reviewed_at = preserved.reviewed_at;
+        itemOut.review_version = preserved.review_version;
+        itemOut.review_history = preserved.review_history || [];
+      }
+      return itemOut;
     });
 
-    const dtiScore100 = labeled18.reduce((acc, it) => acc + Number(it.weight_combined) * (Number(it.score_suggested) / 3.0) * 100, 0);
-    const maturityLevel = dtiScore100 >= 90 ? "Mức 5 - Dẫn dắt" : dtiScore100 >= 75 ? "Mức 4 - Nâng cao" : dtiScore100 >= 55 ? "Mức 3 - Hình thành" : dtiScore100 >= 35 ? "Mức 2 - Bắt đầu" : "Mức 1 - Khởi động";
+    const dtiScore100 = labeled18.reduce(
+      (acc, it) => acc + Number(it.weight_combined) * (Number(it.score_suggested) / 3.0) * 100,
+      0
+    );
+    const hasAllExpert = labeled18.every(
+      (it) => it.expert_score !== null && it.expert_score !== undefined
+    );
+    const dtiFinal100 = hasAllExpert
+      ? Number(
+          labeled18
+            .reduce(
+              (acc, it) => acc + Number(it.weight_combined) * (Number(it.expert_score) / 3.0) * 100,
+              0
+            )
+            .toFixed(2)
+        )
+      : null;
+
+    const maturityLevel =
+      dtiScore100 >= 90
+        ? "Mức 5 - Dẫn dắt"
+        : dtiScore100 >= 75
+          ? "Mức 4 - Nâng cao"
+          : dtiScore100 >= 55
+            ? "Mức 3 - Hình thành"
+            : dtiScore100 >= 35
+              ? "Mức 2 - Bắt đầu"
+              : dtiScore100 >= 15
+                ? "Mức 1 - Khởi động"
+                : "Mức 0 - Chưa chuyển đổi số";
 
     const pillarScores = {};
     ["CX", "ST", "IN", "OP", "CU", "DA"].forEach((pCode) => {
       const sub = labeled18.filter((x) => x.pillar_code === pCode);
       const s3 = sub.reduce((a, b) => a + Number(b.score_suggested), 0) / Math.max(1, sub.length);
-      pillarScores[pCode] = { score_0_3: s3, score_100: (s3 / 3.0) * 100 };
+      pillarScores[pCode] = { score_0_3: Number(s3.toFixed(4)), score_100: Number(((s3 / 3.0) * 100).toFixed(2)) };
     });
+
+    const activeFields = labeled18.filter((x) => x.evidence_quote && x.evidence_quote.trim().length > 0);
+    const verifiedFieldsCount = labeled18.filter(
+      (x) => x.status_flag === "VERIFIED" || x.status_flag === "VERIFIED_ZERO"
+    ).length;
+    const avgActiveRel =
+      activeFields.length > 0
+        ? activeFields.reduce((a, b) => a + Number(b.field_reliability_score), 0) / activeFields.length
+        : 0.0;
+    const avgAllRel =
+      labeled18.reduce((a, b) => a + Number(b.field_reliability_score), 0) / Math.max(1, labeled18.length);
+    const reportRelRate =
+      activeFields.length > 0
+        ? Number(((0.70 * avgActiveRel + 0.30 * avgAllRel) * 100).toFixed(2))
+        : Number((avgAllRel * 100).toFixed(2));
+    const relGrade =
+      reportRelRate >= 85
+        ? "Hạng A - Độ tin cậy Cao"
+        : reportRelRate >= 70
+          ? "Hạng B - Độ tin cậy Khá"
+          : reportRelRate >= 50
+            ? "Hạng C - Trung bình (Cần rà soát)"
+            : "Hạng D - Độ tin cậy Thấp";
+    const faithfulnessRate =
+      activeFields.length > 0
+        ? Number(
+            (
+              (activeFields.filter((x) => Number(x.reliability_breakdown.quote_match_score) >= 0.9).length /
+                activeFields.length) *
+              100
+            ).toFixed(2)
+          )
+        : null;
+    const fieldsRequiringReview = labeled18
+      .filter((x) => x.status_flag !== "VERIFIED" && x.status_flag !== "VERIFIED_ZERO")
+      .map((x) => x.field_code);
 
     const cleanRel = chunks.filter((c) => c.is_dti_relevant && !c.font_corrupted);
     const cleanNoise = chunks.filter((c) => !c.is_dti_relevant && !c.font_corrupted);
     let previewChunks = cleanRel.slice(0, 60).concat(cleanNoise.slice(0, 15));
     if (!previewChunks.length) previewChunks = chunks.slice(0, 60);
 
-    const industryNames = DATA.schema.industries || { NH: "Ngân hàng – Tài chính", CN: "Công nghệ – Viễn thông", SX: "Sản xuất – Bán lẻ" };
     return {
       report_id: meta.report_id,
       ticker: meta.ticker,
@@ -1218,11 +1761,16 @@ STANDALONE_ENGINE_JS = r"""
       industry_id: meta.industry_id,
       industry_name: industryNames[meta.industry_id] || meta.industry_id,
       fiscal_year: meta.fiscal_year,
+      analysis_status: "COMPLETED",
       dti_ar_score: Number(dtiScore100.toFixed(2)),
+      dti_ar_score_final: dtiFinal100,
       maturity_level: maturityLevel,
-      reliability_rate: 97.65,
-      reliability_grade: "Hạng A - Độ tin cậy Cao",
-      faithfulness_rate: 100.0,
+      report_reliability: reportRelRate,
+      reliability_rate: reportRelRate,
+      reliability_grade: relGrade,
+      faithfulness_rate: faithfulnessRate,
+      verified_count: verifiedFieldsCount,
+      verified_fields_count: verifiedFieldsCount,
       report_metadata: {
         report_id: meta.report_id,
         ticker: meta.ticker,
@@ -1231,6 +1779,8 @@ STANDALONE_ENGINE_JS = r"""
         industry_name: industryNames[meta.industry_id] || meta.industry_id,
         fiscal_year: meta.fiscal_year,
         mode_used: "local_builtin_standalone",
+        analysis_status: "COMPLETED",
+        is_readable: true,
         total_pages: pages.length,
         total_chunks: chunks.length,
         relevant_chunks_count: chunks.filter((c) => c.is_dti_relevant).length,
@@ -1238,15 +1788,18 @@ STANDALONE_ENGINE_JS = r"""
         font_warning: (pdfDiag && pdfDiag.fontWarning) || "",
       },
       overall_evaluation: {
+        analysis_status: "COMPLETED",
         dti_ar_score_100: Number(dtiScore100.toFixed(2)),
-        dti_ar_score_final: Number(dtiScore100.toFixed(2)),
+        dti_ar_score_final: dtiFinal100,
         maturity_level: maturityLevel,
         pillar_scores: pillarScores,
-        report_reliability_rate_percent: 97.65,
-        reliability_grade: "Hạng A - Độ tin cậy Cao",
-        faithfulness_quote_rate_percent: 100.0,
-        verified_fields_count: 18,
-        fields_requiring_review: [],
+        report_reliability: reportRelRate,
+        report_reliability_rate_percent: reportRelRate,
+        reliability_grade: relGrade,
+        faithfulness_quote_rate_percent: faithfulnessRate,
+        verified_fields_count: verifiedFieldsCount,
+        verified_count: verifiedFieldsCount,
+        fields_requiring_review: fieldsRequiringReview,
       },
       labeled_18_indicators: labeled18,
       filtered_chunks_preview: previewChunks,
@@ -1287,7 +1840,7 @@ STANDALONE_ENGINE_JS = r"""
       const rid = decodeURIComponent(csvMatch[1]);
       const detail = DATA.reportsDetailById[rid];
       if (detail) {
-        const headers = ["field_code","pillar_code","field_name","score_suggested","score_final","weight_combined","field_reliability_score","status_flag","page_no","evidence_quote"];
+        const headers = ["field_code","pillar_code","field_name","score_suggested","score_final","weight_combined","field_reliability_score","status_flag","expert_review_status","page_no","evidence_quote"];
         const lines = [headers.join(",")];
         (detail.labeled_18_indicators || []).forEach((it) => {
           const row = headers.map((h) => {
@@ -1313,6 +1866,78 @@ STANDALONE_ENGINE_JS = r"""
     return originalWindowOpen(url, target);
   };
 
+  function reanalyzeReportOffline(rid) {
+    const existing = DATA.reportsDetailById[rid];
+    if (!existing) return null;
+    const preservedReviewsMap = {};
+    const existingWeightsMap = {};
+    (existing.labeled_18_indicators || []).forEach((it) => {
+      existingWeightsMap[it.field_code] = {
+        weight_ahp: it.weight_ahp ?? 1 / 18,
+        weight_entropy: it.weight_entropy ?? 1 / 18,
+        weight_combined: it.weight_combined ?? 1 / 18,
+      };
+      const st = String(it.expert_review_status || "PENDING").toUpperCase();
+      if (
+        ["ACCEPTED", "MODIFIED", "REJECTED", "INDEPENDENT_GOLD"].includes(st) &&
+        it.expert_score !== null &&
+        it.expert_score !== undefined
+      ) {
+        preservedReviewsMap[it.field_code] = {
+          expert_score: Number(it.expert_score),
+          score_final: Number(
+            it.score_final !== null && it.score_final !== undefined ? it.score_final : it.expert_score
+          ),
+          expert_review_status: st,
+          reviewer_name: it.reviewer_name || it.reviewed_by || "Chuyên gia đánh giá",
+          reviewed_by: it.reviewed_by || it.reviewer_name || "Chuyên gia đánh giá",
+          reviewed_at: it.reviewed_at || null,
+          review_version: Number(it.review_version || 1),
+          review_history: it.review_history || [],
+        };
+      }
+    });
+    const pagesList = existing.pages || [];
+    const rawText = pagesList
+      .map((p, idx) => `--- Trang ${p.page_no || idx + 1} ---\n${p.clean_text || p.raw_text || ""}`)
+      .join("\n\n");
+    const reanalyzed = analyzeCustomReportClientSide(
+      rawText,
+      {
+        report_id: existing.report_id || rid,
+        ticker: existing.ticker || rid.split("_")[0],
+        company_name: existing.company_name || rid,
+        industry_id: existing.industry_id || "CN",
+        fiscal_year: Number(existing.fiscal_year || 2024),
+        weights_override: existingWeightsMap,
+        pages_override: pagesList.length > 0 ? pagesList : null,
+      },
+      null,
+      preservedReviewsMap
+    );
+    reanalyzed.overall_evaluation.reanalyzed_at = new Date().toISOString();
+    DATA.reportsDetailById[rid] = reanalyzed;
+    const sumIdx = DATA.reportsSummary.findIndex((x) => x.report_id === rid);
+    if (sumIdx >= 0) {
+      DATA.reportsSummary[sumIdx] = {
+        ...DATA.reportsSummary[sumIdx],
+        analysis_status: reanalyzed.analysis_status,
+        dti_ar_score: reanalyzed.dti_ar_score,
+        dti_ar_score_100: reanalyzed.dti_ar_score,
+        dti_ar_score_final: reanalyzed.dti_ar_score_final,
+        maturity_level: reanalyzed.maturity_level,
+        reliability_rate: reanalyzed.reliability_rate,
+        report_reliability_rate_percent: reanalyzed.reliability_rate,
+        reliability_grade: reanalyzed.reliability_grade,
+        faithfulness_rate: reanalyzed.faithfulness_rate,
+        verified_fields_count: reanalyzed.verified_fields_count,
+        pillar_scores: reanalyzed.overall_evaluation.pillar_scores,
+      };
+    }
+    persistLocalState();
+    return reanalyzed;
+  }
+
   async function handleOfflineApiRequest(url, options) {
     const parsedUrl = new URL(url, "http://127.0.0.1:8000");
     const path = parsedUrl.pathname;
@@ -1325,7 +1950,17 @@ STANDALONE_ENGINE_JS = r"""
       });
 
     if (path === "/api/health") {
-      return makeJsonResp({ status: "ok", app_name: "AI Báo Cáo Chuyển Đổi", version: "1.1.0" });
+      return makeJsonResp({
+        status: "ok",
+        app_name: "AI Báo Cáo Chuyển Đổi",
+        version: "1.1.0",
+        framework: "standalone-offline-js",
+        nlp_engine: {
+          engine_mode: "standalone_offline_js",
+          phobert_runtime: "standalone_js_lexicon_classifier",
+          model_loaded: false,
+        },
+      });
     }
     if (path === "/api/schema") return makeJsonResp(DATA.schema);
     if (path === "/api/reports" && method === "GET") return makeJsonResp(DATA.reportsSummary);
@@ -1342,7 +1977,14 @@ STANDALONE_ENGINE_JS = r"""
     const analyzeSampleMatch = path.match(/^\/api\/analyze-sample\/([^/]+)$/);
     if (analyzeSampleMatch && method === "POST") {
       const rid = decodeURIComponent(analyzeSampleMatch[1]);
-      const d = DATA.reportsDetailById[rid];
+      const d = reanalyzeReportOffline(rid);
+      return d ? makeJsonResp(d) : makeJsonResp({ detail: "Not found" }, 404);
+    }
+
+    const reanalyzeMatch = path.match(/^\/api\/reports\/([^/]+)\/reanalyze$/);
+    if (reanalyzeMatch && method === "POST") {
+      const rid = decodeURIComponent(reanalyzeMatch[1]);
+      const d = reanalyzeReportOffline(rid);
       return d ? makeJsonResp(d) : makeJsonResp({ detail: "Not found" }, 404);
     }
 
@@ -1351,66 +1993,137 @@ STANDALONE_ENGINE_JS = r"""
       const rid = decodeURIComponent(reviewMatch[1]);
       const detail = DATA.reportsDetailById[rid];
       if (!detail) return makeJsonResp({ detail: "Not found" }, 404);
-      const body = JSON.parse(options.body || "{}");
+      const body = typeof options.body === "string" ? JSON.parse(options.body || "{}") : (options.body || {});
       const reviews = body.reviews || [];
+      const reviewerName = String(body.reviewer_name || "Chuyên gia đánh giá").trim() || "Chuyên gia đánh giá";
+      const reviewedAt = new Date().toISOString();
       const revMap = {};
       reviews.forEach((r) => { revMap[r.field_code] = r; });
 
       (detail.labeled_18_indicators || []).forEach((item) => {
         if (revMap[item.field_code]) {
           const r = revMap[item.field_code];
-          item.score_final = Number(r.score_final);
-          item.expert_review_status = r.action === "modify" ? "MODIFIED" : "ACCEPTED";
+          const prevExpertScore = item.expert_score !== undefined ? item.expert_score : null;
+          const newScore = Number(r.score_final);
+          const aiScore =
+            item.ai_score !== undefined && item.ai_score !== null
+              ? Number(item.ai_score)
+              : Number(item.score_suggested || 0);
+          const actionStr = String(r.action || "").toLowerCase();
+          let revStatus = "ACCEPTED";
+          if (actionStr === "reject" || actionStr === "rejected") {
+            revStatus = "REJECTED";
+          } else if (actionStr === "modify" || actionStr === "modified" || newScore !== aiScore) {
+            revStatus = "MODIFIED";
+          }
+          const nextVer = Number(item.review_version || 0) + 1;
+          item.expert_score = newScore;
+          item.score_final = newScore;
+          item.expert_review_status = revStatus;
+          item.reviewer_name = String(r.reviewer_name || reviewerName).trim() || reviewerName;
+          item.reviewed_by = item.reviewer_name;
+          item.reviewed_at = reviewedAt;
+          item.review_version = nextVer;
+          if (!Array.isArray(item.review_history)) item.review_history = [];
+          item.review_history.push({
+            review_version: nextVer,
+            previous_expert_score: prevExpertScore,
+            new_expert_score: newScore,
+            ai_score_at_review: aiScore,
+            action: revStatus,
+            reviewer_name: item.reviewer_name,
+            reviewed_at: reviewedAt,
+          });
         }
       });
 
-      const finalScore = (detail.labeled_18_indicators || []).reduce(
-        (acc, it) => acc + Number(it.weight_combined || 1/18) * (Number(it.score_final) / 3.0) * 100,
-        0
+      const reviewedItems = (detail.labeled_18_indicators || []).filter(
+        (it) => it.score_final !== null && it.score_final !== undefined
       );
-      detail.overall_evaluation.dti_ar_score_final = Number(finalScore.toFixed(2));
-      const sumItem = DATA.reportsSummary.find((x) => x.report_id === rid);
-      if (sumItem) sumItem.dti_ar_score_final = Number(finalScore.toFixed(2));
+      if (reviewedItems.length > 0) {
+        const finalScore = (detail.labeled_18_indicators || []).reduce((acc, it) => {
+          const s =
+            it.score_final !== null && it.score_final !== undefined
+              ? Number(it.score_final)
+              : Number(it.score_suggested || 0);
+          return acc + Number(it.weight_combined || 1 / 18) * (s / 3.0) * 100;
+        }, 0);
+        detail.dti_ar_score_final = Number(finalScore.toFixed(2));
+        detail.overall_evaluation.dti_ar_score_final = Number(finalScore.toFixed(2));
+        const sumItem = DATA.reportsSummary.find((x) => x.report_id === rid);
+        if (sumItem) sumItem.dti_ar_score_final = Number(finalScore.toFixed(2));
+      }
       persistLocalState();
       return makeJsonResp(detail);
     }
 
     if (path === "/api/analyze-upload" && method === "POST") {
-      const formData = options.body;
+      const formData = options && options.body;
       let ticker = "DN_MOI";
       let companyName = "Doanh nghiệp Tải lên";
       let industryId = "CN";
       let fiscalYear = 2024;
       let rawText = "";
       let pdfDiag = null;
+      let hasUploadedFile = false;
 
-      if (formData instanceof FormData) {
-        ticker = String(formData.get("ticker") || ticker).toUpperCase().trim();
-        companyName = String(formData.get("company_name") || companyName).trim();
-        industryId = String(formData.get("industry_id") || industryId).toUpperCase().trim();
+      if (typeof FormData !== "undefined" && formData instanceof FormData) {
+        ticker = String(formData.get("ticker") || ticker).toUpperCase().trim() || "DN_MOI";
+        companyName = String(formData.get("company_name") || companyName).trim() || "Doanh nghiệp Tải lên";
+        industryId = String(formData.get("industry_id") || industryId).toUpperCase().trim() || "CN";
         fiscalYear = Number(formData.get("fiscal_year") || 2024);
         rawText = String(formData.get("raw_text") || "");
         const fileObj = formData.get("file");
         if (fileObj && typeof fileObj.arrayBuffer === "function" && fileObj.size > 0) {
+          hasUploadedFile = true;
           pdfDiag = await extractTextFromUploadedFileJS(fileObj);
           if (pdfDiag.extractedOk && pdfDiag.rawText && pdfDiag.rawText.trim()) {
             rawText = pdfDiag.rawText;
           } else if (!rawText.trim()) {
-            rawText = pdfDiag.rawText || "";
+            rawText = "";
           }
         }
+      } else if (formData && typeof formData === "object") {
+        ticker = String(formData.ticker || ticker).toUpperCase().trim() || "DN_MOI";
+        companyName = String(formData.company_name || companyName).trim() || "Doanh nghiệp Tải lên";
+        industryId = String(formData.industry_id || industryId).toUpperCase().trim() || "CN";
+        fiscalYear = Number(formData.fiscal_year || 2024);
+        rawText = String(formData.raw_text || "");
+      } else if (typeof formData === "string" && formData.trim()) {
+        try {
+          const parsedBody = JSON.parse(formData);
+          ticker = String(parsedBody.ticker || ticker).toUpperCase().trim() || "DN_MOI";
+          companyName = String(parsedBody.company_name || companyName).trim() || "Doanh nghiệp Tải lên";
+          industryId = String(parsedBody.industry_id || industryId).toUpperCase().trim() || "CN";
+          fiscalYear = Number(parsedBody.fiscal_year || 2024);
+          rawText = String(parsedBody.raw_text || "");
+        } catch (e) {
+          rawText = "";
+        }
       }
-      if (!rawText.trim()) {
-        rawText = `Báo cáo thường niên ${companyName} (${ticker}) năm ${fiscalYear}. Doanh nghiệp đã triển khai hệ thống ERP, Cloud, CRM và kho dữ liệu tập trung phục vụ khách hàng số.`;
+
+      if (!hasUploadedFile && !rawText.trim()) {
+        return makeJsonResp(
+          {
+            detail:
+              "Bắt buộc phải tải lên tệp báo cáo (PDF/TXT) hoặc dán nội dung văn bản báo cáo. Hệ thống không tự tạo dữ liệu giả định.",
+          },
+          400
+        );
       }
+
       const reportId = `${ticker}_${fiscalYear}`;
-      const newDetail = analyzeCustomReportClientSide(rawText, {
-        report_id: reportId,
-        ticker,
-        company_name: companyName,
-        industry_id: industryId,
-        fiscal_year: fiscalYear,
-      }, pdfDiag);
+      const newDetail = analyzeCustomReportClientSide(
+        rawText,
+        {
+          report_id: reportId,
+          ticker,
+          company_name: companyName,
+          industry_id: industryId,
+          fiscal_year: fiscalYear,
+        },
+        pdfDiag
+      );
       DATA.reportsDetailById[reportId] = newDetail;
       const existingIdx = DATA.reportsSummary.findIndex((x) => x.report_id === reportId);
       const summaryRow = {
@@ -1420,15 +2133,16 @@ STANDALONE_ENGINE_JS = r"""
         industry_id: industryId,
         industry_name: newDetail.industry_name,
         fiscal_year: fiscalYear,
+        analysis_status: newDetail.analysis_status,
         dti_ar_score: newDetail.dti_ar_score,
         dti_ar_score_100: newDetail.dti_ar_score,
-        dti_ar_score_final: newDetail.dti_ar_score,
+        dti_ar_score_final: newDetail.dti_ar_score_final,
         maturity_level: newDetail.maturity_level,
         reliability_rate: newDetail.reliability_rate,
         report_reliability_rate_percent: newDetail.reliability_rate,
         reliability_grade: newDetail.reliability_grade,
-        faithfulness_rate: 100.0,
-        verified_fields_count: 18,
+        faithfulness_rate: newDetail.faithfulness_rate,
+        verified_fields_count: newDetail.verified_fields_count,
         pillar_scores: newDetail.overall_evaluation.pillar_scores,
       };
       if (existingIdx >= 0) DATA.reportsSummary[existingIdx] = summaryRow;
@@ -1448,12 +2162,21 @@ STANDALONE_ENGINE_JS = r"""
     try {
       const resp = await originalFetch(input, init);
       if (resp.ok) return resp;
+      if (resp.status >= 400 && resp.status < 500) {
+        return resp;
+      }
       if (urlStr.startsWith("/api/")) {
+        if (typeof window.notifyOfflineFallback === "function") {
+          window.notifyOfflineFallback();
+        }
         return await handleOfflineApiRequest(urlStr, init);
       }
       return resp;
     } catch (err) {
       if (urlStr.startsWith("/api/")) {
+        if (typeof window.notifyOfflineFallback === "function") {
+          window.notifyOfflineFallback();
+        }
         return await handleOfflineApiRequest(urlStr, init);
       }
       throw err;
@@ -1521,12 +2244,12 @@ def sync_dist_bundle() -> None:
     if bundle_pycache.exists():
         shutil.rmtree(bundle_pycache, ignore_errors=True)
 
-    for rel in ("app.py", "desktop_launcher.py", "README.md", "requirements.txt"):
+    for rel in ("app.py", "build_package.py", "desktop_launcher.py", "README.md", "requirements.txt"):
         src = ROOT / rel
         if src.exists():
             shutil.copy2(src, BUNDLE_DIR / rel)
 
-    for folder in ("backend", "frontend", "db", "docs"):
+    for folder in ("backend", "frontend", "db", "docs", "tests"):
         src_dir = ROOT / folder
         dst_dir = BUNDLE_DIR / folder
         if not src_dir.exists():
@@ -1564,6 +2287,8 @@ def build_zip_archive() -> pathlib.Path:
             if path.is_file():
                 arcname = pathlib.Path("AI_Bao_Cao_Chuyen_Doi") / path.relative_to(BUNDLE_DIR)
                 zf.write(path, arcname.as_posix())
+    dist_zip = DIST_ROOT / "AI_Bao_Cao_Chuyen_Doi_Gui_GVHD.zip"
+    shutil.copy2(ZIP_OUT, dist_zip)
     return ZIP_OUT
 
 

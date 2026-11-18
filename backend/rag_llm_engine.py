@@ -93,18 +93,28 @@ class HybridRAGRetriever:
         for t in tokens:
             tf_map[t] = tf_map.get(t, 0) + 1
 
+        # Use an effective corpus size >= 18 (the 18-indicator DTI domain space)
+        # so short 1-chunk or 2-chunk documents do not suffer degenerate IDF (~0.28).
+        effective_n = max(18, self.num_docs)
         score = 0.0
         for qt in set(query_tokens):
             tf = tf_map.get(qt, 0)
             if tf == 0:
                 continue
-            df = self.doc_freqs.get(qt, 0)
-            idf = math.log(1.0 + (self.num_docs - df + 0.5) / (df + 0.5))
+            df = min(effective_n, self.doc_freqs.get(qt, 0))
+            idf = math.log(1.0 + (effective_n - df + 0.5) / (df + 0.5))
             denom = tf + k1 * (1.0 - b + b * (dl / max(1.0, self.avg_dl)))
             score += idf * ((tf * (k1 + 1.0)) / max(1e-6, denom))
 
         # Normalize BM25 score into [0.0, 1.0] using soft saturation
-        return score / (score + 4.5)
+        return score / (score + 3.2)
+
+    @staticmethod
+    def _contains_kw(norm_haystack: str, norm_kw: str) -> bool:
+        if not norm_haystack or not norm_kw:
+            return False
+        pattern = rf"(?<![\wÀ-ỹ]){re.escape(norm_kw)}(?![\wÀ-ỹ])"
+        return bool(re.search(pattern, norm_haystack))
 
     def _compute_semantic_overlap(self, indicator: Dict[str, Any], chunk: Dict[str, Any]) -> float:
         field_code = indicator["field_code"]
@@ -118,50 +128,103 @@ class HybridRAGRetriever:
         if re.search(rf"\b{re.escape(field_code.lower())}\b", norm_title) or re.search(
             rf"\b{re.escape(field_code.lower())}\b", norm_text
         ):
-            explicit_tag = 0.48
-        elif re.search(r"\b(?:cx|st|in|op|cu|da)[123]\b", norm_title):
-            # Explicitly tagged for a DIFFERENT indicator -> strong negative penalty to prevent cross-indicator bleed
-            return 0.04
+            explicit_tag = 0.52
+        elif re.search(r"\b(?:cx|st|in|op|cu|da)[123]\b", norm_title) or re.search(
+            r"\b(?:cx|st|in|op|cu|da)[123]\b", norm_text
+        ):
+            # Explicitly tagged for a DIFFERENT indicator -> zero overlap to prevent cross-indicator bleed
+            return 0.0
 
-        common_kws: List[str] = indicator.get("keywords_common", [])
+        common_kws: List[str] = list(indicator.get("keywords_common", []))
+        if field_code == "CX1" and "giao dịch số" not in common_kws:
+            common_kws.append("giao dịch số")
+
         ind_kws_map: Dict[str, List[str]] = indicator.get("keywords_by_industry", {})
-        ind_kws: List[str] = ind_kws_map.get(self.industry_id, [])
+        ind_kws: List[str] = list(ind_kws_map.get(self.industry_id, []))
         all_other_ind_kws: List[str] = []
         for k_list in ind_kws_map.values():
             all_other_ind_kws.extend(k_list)
 
+        # If chunk does NOT have an explicit tag for IN2, avoid letting standalone "CRM" bleed into IN2
+        # when the chunk is about customer channels / sales / marketing (CX1/CX2/CX3) and has no ERP/Core keywords.
+        if field_code == "IN2" and explicit_tag == 0.0:
+            has_core_erp_kw = any(
+                self._contains_kw(norm_text, _normalize_vi(k))
+                for k in (
+                    "erp",
+                    "sap",
+                    "s/4hana",
+                    "oracle",
+                    "core banking",
+                    "hệ thống quản trị lõi",
+                    "phần mềm quản trị",
+                    "hệ thống thông tin quản lý",
+                    "tích hợp hệ thống",
+                    "temenos",
+                    "silverlake",
+                    "mes",
+                    "dms",
+                )
+            )
+            if not has_core_erp_kw and any(
+                self._contains_kw(norm_text, _normalize_vi(cx_k))
+                for cx_k in (
+                    "giao dịch số",
+                    "kênh số",
+                    "bán hàng",
+                    "cá nhân hóa",
+                    "chăm sóc khách hàng",
+                    "đa kênh",
+                    "omnichannel",
+                    "omni-channel",
+                )
+            ):
+                common_kws = [k for k in common_kws if _normalize_vi(k) != "crm"]
+
         phrase_hits = 0.0
         for kw in common_kws:
             n_kw = _normalize_vi(kw)
-            if n_kw and n_kw in norm_text:
+            if n_kw and self._contains_kw(norm_text, n_kw):
                 phrase_hits += 1.0
-                if n_kw in norm_title:
+                if self._contains_kw(norm_title, n_kw):
                     phrase_hits += 0.5
 
+        norm_ind_kws = {_normalize_vi(x) for x in ind_kws if x}
         for kw in ind_kws:
             n_kw = _normalize_vi(kw)
-            if n_kw and n_kw in norm_text:
+            if n_kw and self._contains_kw(norm_text, n_kw):
                 phrase_hits += 1.25
-                if n_kw in norm_title:
+                if self._contains_kw(norm_title, n_kw):
                     phrase_hits += 0.5
 
         for kw in all_other_ind_kws:
             n_kw = _normalize_vi(kw)
-            if n_kw and n_kw not in [_normalize_vi(x) for x in ind_kws] and n_kw in norm_text:
-                phrase_hits += 0.6
+            if n_kw and n_kw not in norm_ind_kws and self._contains_kw(norm_text, n_kw):
+                phrase_hits += 0.75
 
-        # Also check field_name token overlap
+        # Require at least one indicator-specific keyword match or explicit indicator code tag.
+        # Generic field_name words ("hệ", "thống", "số", "quản", "trị") alone must NOT trigger false matches.
+        if explicit_tag == 0.0 and phrase_hits <= 0.0:
+            return 0.0
+
+        # Also check field_name token overlap only when indicator keywords/tag already matched
         field_name_tokens = [
-            t for t in _tokenize_vi(indicator.get("field_name", ""))
-            if len(t) > 2 and t not in {"cho", "của", "và", "các", "trên", "trong", "hoặc", "với"}
+            t
+            for t in _tokenize_vi(indicator.get("field_name", ""))
+            if len(t) > 2
+            and t not in {"cho", "của", "và", "các", "trên", "trong", "hoặc", "với", "hệ", "thống", "số"}
         ]
         chunk_token_set = set(_tokenize_vi(chunk_text))
         fn_overlap = (
             sum(1 for t in field_name_tokens if t in chunk_token_set) / max(1, len(field_name_tokens))
+            if field_name_tokens
+            else 0.0
         )
 
-        phrase_score = min(1.0, phrase_hits / 3.2)
-        sem_score = min(1.0, explicit_tag + 0.65 * phrase_score + 0.35 * fn_overlap)
+        # Since keywords_common are synonyms/alternatives for the indicator, matching >= 1 domain keyword
+        # already establishes strong semantic relevance to this indicator.
+        phrase_score = min(1.0, 0.55 + 0.22 * phrase_hits) if phrase_hits > 0 else 0.0
+        sem_score = min(1.0, explicit_tag + 0.72 * phrase_score + 0.28 * fn_overlap)
         return round(sem_score, 4)
 
     def retrieve_for_indicator(self, field_code: str, top_k: int = 5) -> List[Dict[str, Any]]:
@@ -172,11 +235,7 @@ class HybridRAGRetriever:
 
         common_kws = indicator.get("keywords_common", [])
         ind_kws = indicator.get("keywords_by_industry", {}).get(self.industry_id, [])
-        query_str = " ".join(
-            [indicator.get("field_name", ""), indicator.get("verification_question", "")]
-            + common_kws
-            + ind_kws
-        )
+        query_str = " ".join([indicator.get("field_name", "")] + common_kws + ind_kws)
         query_tokens = _tokenize_vi(query_str)
         expected_ents = set(indicator.get("expected_entities", []))
 
@@ -185,23 +244,22 @@ class HybridRAGRetriever:
             sem_score = self._compute_semantic_overlap(indicator, ch)
             bm25_score = self._compute_bm25(query_tokens, idx)
 
-            ents = ch.get("detected_entities") or extract_dti_entities(ch.get("text", ""))
-            ent_boost = 0.0
-            for e_type in expected_ents:
-                if ents.get(e_type):
-                    ent_boost += 0.05
-            ent_boost = min(0.14, ent_boost)
-
-            # If semantic overlap is near zero (e.g. tagged for a different indicator), suppress score
-            if sem_score <= 0.06:
-                hybrid_score = 0.25 * sem_score + 0.10 * bm25_score
+            # Strict indicator relevance: if semantic overlap is 0 (no indicator keywords/tag matched),
+            # do NOT let generic BM25 words or entity boosts create cross-indicator false positives.
+            if sem_score <= 0.0:
+                hybrid_score = 0.0
             else:
-                hybrid_score = 0.60 * sem_score + 0.40 * bm25_score + ent_boost
+                ents = ch.get("detected_entities") or extract_dti_entities(ch.get("text", ""))
+                ent_boost = 0.0
+                for e_type in expected_ents:
+                    if ents.get(e_type):
+                        ent_boost += 0.05
+                ent_boost = min(0.14, ent_boost)
 
-            # Incorporate PhoBERT relevance confidence
-            phobert_prob = float(ch.get("phobert_prob", 0.85))
-            if phobert_prob < 0.45:
-                hybrid_score *= 0.35
+                hybrid_score = 0.65 * sem_score + 0.35 * bm25_score + ent_boost
+                phobert_prob = float(ch.get("phobert_prob", 0.5))
+                if phobert_prob < 0.45:
+                    hybrid_score *= 0.35
 
             hybrid_score = round(max(0.0, min(0.99, hybrid_score)), 4)
 
@@ -344,37 +402,403 @@ def _select_verbatim_evidence_quote(chunk_text: str, indicator: Dict[str, Any], 
     return body_text if body_text in chunk_text else chunk_text.strip()
 
 
-DEPLOYMENT_VERBS = [
-    "đã triển khai",
-    "đã vận hành",
-    "đang vận hành",
-    "đưa vào vận hành",
-    "đã hoàn thành",
-    "hoàn thành triển khai",
-    "vận hành chính thức",
-    "vận hành đồng bộ",
-    "đã áp dụng",
-    "đang triển khai",
-    "đã thành lập",
-    "đã xây dựng",
-    "đạt hơn",
-    "chiếm",
-    "tự động hóa",
-]
+NEGATION_PHRASES = (
+    "chưa triển khai",
+    "chưa áp dụng",
+    "chưa thực hiện",
+    "chưa có",
+    "không triển khai",
+    "chưa đầu tư",
+    "chưa xây dựng",
+    "chưa hoàn thành",
+    "chưa vận hành",
+    "chưa đưa vào",
+)
 
-FUTURE_ONLY_PHRASES = [
+PLAN_TARGET_PHRASES = (
     "dự kiến",
+    "kế hoạch",
+    "mục tiêu",
     "định hướng",
-    "kế hoạch đến năm",
-    "mục tiêu đến năm",
+    "chiến lược đến",
+    "lộ trình",
     "sẽ triển khai",
+    "vào năm tới",
+    "trong năm tới",
+    "giai đoạn tới",
+    "phấn đấu",
+    "kỳ vọng",
+    "hướng tới",
     "nghiên cứu triển khai",
     "nghiên cứu phát triển",
     "trong tương lai",
-    "giai đoạn tới",
     "sắp tới",
     "đang xây dựng lộ trình",
-]
+    "đã xây dựng kế hoạch",
+)
+
+FUTURE_YEAR_CONTEXT_RE = re.compile(
+    r"\b(?:năm|đến|đến năm|giai đoạn|trong năm)\s+(20(?:2[6-9]|3[0-5]))\b",
+    flags=re.IGNORECASE,
+)
+
+ACTIVE_DEPLOYMENT_PHRASES = (
+    "đã triển khai",
+    "đang triển khai",
+    "đã vận hành",
+    "đang vận hành",
+    "đưa vào vận hành",
+    "vận hành chính thức",
+    "vận hành đồng bộ",
+    "đã hoàn thành",
+    "hoàn thành triển khai",
+    "hoàn thành xây dựng",
+    "hoàn thành chuyển đổi",
+    "hoàn thành vận hành",
+    "đã áp dụng",
+    "đang áp dụng",
+    "đã thành lập",
+    "trực tiếp chỉ đạo",
+    "đã xây dựng và vận hành",
+    "đã trang bị",
+    "đã chuyển dịch",
+    "đã phê duyệt và triển khai",
+    "đã phê duyệt và đang triển khai",
+    "đã phê duyệt và giải ngân",
+    "đã giải ngân",
+    "đã phê duyệt kế hoạch phân bổ ngân sách",
+    "đã ban hành và triển khai",
+    "đang thử nghiệm",
+    "đã thử nghiệm",
+    "triển khai thử nghiệm",
+    "triển khai pilot",
+)
+
+DEPLOYMENT_VERBS = list(ACTIVE_DEPLOYMENT_PHRASES)
+FUTURE_ONLY_PHRASES = list(PLAN_TARGET_PHRASES)
+
+
+def _clause_has_active_deployment(norm_clause: str) -> bool:
+    """
+    Checks whether a normalized clause expresses non-negated current/completed
+    operational deployment or pilot execution rather than a future plan/intention.
+    """
+    if not norm_clause:
+        return False
+    if any(neg in norm_clause for neg in NEGATION_PHRASES):
+        return False
+    # Exclude pure plan-building phrases
+    if any(
+        p in norm_clause
+        for p in (
+            "đã xây dựng kế hoạch",
+            "đang xây dựng lộ trình",
+            "dự kiến triển khai",
+            "sẽ triển khai",
+            "nghiên cứu triển khai",
+            "kế hoạch triển khai",
+            "kế hoạch nghiên cứu triển khai",
+        )
+    ):
+        # Unless there is also an explicit completed deployment verb in the same clause
+        if not any(
+            v in norm_clause
+            for v in (
+                "đã triển khai",
+                "đang triển khai",
+                "đã vận hành",
+                "đang vận hành",
+                "đưa vào vận hành",
+                "đã hoàn thành",
+                "đã áp dụng",
+            )
+        ):
+            return False
+
+    if any(v in norm_clause for v in ACTIVE_DEPLOYMENT_PHRASES):
+        return True
+
+    # Check standalone "áp dụng", "thử nghiệm", "pilot", "vận hành" when not governed by plan/future markers
+    has_future_marker = any(
+        p in norm_clause
+        for p in (
+            "dự kiến",
+            "kế hoạch",
+            "mục tiêu",
+            "định hướng",
+            "lộ trình",
+            "sẽ ",
+            "nghiên cứu",
+            "vào năm tới",
+            "trong năm tới",
+            "giai đoạn tới",
+            "phấn đấu",
+            "kỳ vọng",
+            "hướng tới",
+            "trong tương lai",
+            "sắp tới",
+        )
+    ) or bool(FUTURE_YEAR_CONTEXT_RE.search(norm_clause))
+
+    if not has_future_marker and re.search(
+        r"(?<![\wÀ-ỹ])(?:áp dụng|thử nghiệm|pilot|vận hành)(?![\wÀ-ỹ])",
+        norm_clause,
+    ):
+        return True
+
+    return False
+
+
+def _clause_has_future_plan(norm_clause: str) -> bool:
+    """Checks whether a normalized clause contains future plan/target markers or future years 2026..2035."""
+    if not norm_clause:
+        return False
+    # Ignore "theo định hướng tiêu chuẩn ISO 27001" or "kế hoạch phân bổ ngân sách" when actively deployed
+    cleaned = norm_clause
+    if _clause_has_active_deployment(norm_clause):
+        cleaned = cleaned.replace("theo định hướng tiêu chuẩn", "")
+        cleaned = cleaned.replace("đã phê duyệt kế hoạch phân bổ ngân sách", "")
+        cleaned = cleaned.replace("hoàn thành 100% chỉ tiêu kế hoạch", "")
+        cleaned = re.sub(
+            r"đã hoàn thành\s+\d+(?:[.,]\d+)?\s*%\s+(?:các\s+)?(?:sáng kiến|mục tiêu|dự án|chỉ tiêu)[^.;]*",
+            "",
+            cleaned,
+        )
+
+    if any(p in cleaned for p in PLAN_TARGET_PHRASES):
+        return True
+    if FUTURE_YEAR_CONTEXT_RE.search(cleaned):
+        return True
+    return False
+
+
+def classify_evidence_modality(text: str) -> Dict[str, Any]:
+    """
+    Analyzes clause/sentence modality and temporality of an evidence passage to distinguish:
+      1. NEGATED ("chưa triển khai", "không triển khai", ... without future plan)
+         -> max_score = 0, status_flag = "VERIFIED_ZERO", evidence_state = "VERIFIED_ZERO"
+      2. PLAN_ONLY (future plan / target only, or negated + future plan)
+         -> max_score = 1, target numbers classified as TARGET_METRIC (never METRIC_NUM)
+      3. DEPLOYED_PARTIAL (deployed / in-progress / pilot without achieved operational metric)
+         -> max_score = 2
+      4. ACHIEVED_QUANTITATIVE (non-negated, non-plan deployment + genuine achieved operational metric)
+         -> max_score = 3
+    """
+    if not text or not str(text).strip():
+        return {
+            "modality": "NO_EVIDENCE",
+            "max_score": 0,
+            "status_flag": "NO_EVIDENCE",
+            "evidence_state": "NO_EVIDENCE",
+            "is_negated": False,
+            "is_plan_only": False,
+            "has_future_plan": False,
+            "has_active_deployment": False,
+            "has_achieved_metric": False,
+            "achieved_metrics": [],
+            "target_metrics": [],
+            "explanation": "Không có dữ liệu bằng chứng trong đoạn văn bản.",
+        }
+
+    raw_str = str(text).strip()
+    lines = [ln.strip() for ln in raw_str.split("\n") if ln.strip()]
+    if len(lines) >= 2 and len(lines[0]) <= 125 and not lines[0].endswith("."):
+        body_text = "\n".join(lines[1:]).strip()
+    else:
+        body_text = raw_str
+
+    # Split into sentences and sub-clauses (splitting on coordinating conjunctions before negation/plan)
+    raw_sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", body_text) if s.strip()]
+    clauses: List[str] = []
+    for sent in raw_sentences:
+        sub_parts = re.split(
+            r"(?:[,;]\s*|\s+(?:và|nhưng|tuy nhiên|đồng thời)\s+)"
+            r"(?=(?:chưa|không|dự kiến|kế hoạch|mục tiêu|định hướng|lộ trình|sẽ|vào năm tới|trong năm tới|giai đoạn tới|phấn đấu|kỳ vọng|hướng tới)\b)",
+            sent,
+            flags=re.IGNORECASE,
+        )
+        for sp in sub_parts:
+            if sp and sp.strip():
+                clauses.append(sp.strip())
+
+    if not clauses:
+        clauses = [body_text]
+
+    has_negation = False
+    has_future_plan = False
+    has_active_deployment = False
+    achieved_metrics: List[str] = []
+    target_metrics: List[str] = []
+
+    for cl in clauses:
+        norm_cl = _normalize_vi(cl)
+        cl_neg = any(neg in norm_cl for neg in NEGATION_PHRASES)
+        cl_active = _clause_has_active_deployment(norm_cl)
+        cl_plan = _clause_has_future_plan(norm_cl)
+
+        if cl_neg:
+            has_negation = True
+        if cl_plan:
+            has_future_plan = True
+        if cl_active:
+            has_active_deployment = True
+
+        cl_ents = extract_dti_entities(cl)
+        for tm in cl_ents.get("TARGET_NUM", []):
+            if tm.lower() not in {x.lower() for x in target_metrics}:
+                target_metrics.append(tm)
+
+        for fy_match in FUTURE_YEAR_CONTEXT_RE.finditer(cl):
+            fy_val = fy_match.group(0).strip()
+            if fy_val.lower() not in {x.lower() for x in target_metrics}:
+                target_metrics.append(fy_val)
+
+        if cl_neg or (cl_plan and not cl_active):
+            # Any numeric metric inside a negated or plan-only clause is a TARGET_METRIC, never an achieved metric
+            for m_val in cl_ents.get("METRIC_NUM", []):
+                if m_val.lower() not in {x.lower() for x in target_metrics}:
+                    target_metrics.append(m_val)
+        else:
+            for m_val in cl_ents.get("METRIC_NUM", []):
+                if m_val.lower() not in {x.lower() for x in achieved_metrics}:
+                    achieved_metrics.append(m_val)
+
+    # Secondary check: if the passage has NO active deployment clause at all, then any numbers
+    # extracted anywhere in the passage cannot be achieved operational metrics.
+    if not has_active_deployment:
+        for m_val in achieved_metrics:
+            if m_val.lower() not in {x.lower() for x in target_metrics}:
+                target_metrics.append(m_val)
+        achieved_metrics = []
+
+    full_ents = extract_dti_entities(body_text)
+    has_tech_or_org = bool(full_ents.get("TECH_SYS") or full_ents.get("ORG_ROLE"))
+
+    if has_negation and not has_active_deployment:
+        if has_future_plan:
+            return {
+                "modality": "PLAN_ONLY",
+                "max_score": 1,
+                "status_flag": "VERIFIED",
+                "evidence_state": "EVIDENCE_FOUND",
+                "is_negated": True,
+                "is_plan_only": True,
+                "has_future_plan": True,
+                "has_active_deployment": False,
+                "has_achieved_metric": False,
+                "achieved_metrics": [],
+                "target_metrics": target_metrics,
+                "explanation": (
+                    "Mới ở mức kế hoạch / mục tiêu dự kiến (chưa có minh chứng kết quả đã thực hiện): "
+                    "Văn bản nêu rõ doanh nghiệp hiện chưa triển khai và mới dự kiến/lên kế hoạch trong tương lai."
+                ),
+            }
+        return {
+            "modality": "NEGATED",
+            "max_score": 0,
+            "status_flag": "VERIFIED_ZERO",
+            "evidence_state": "VERIFIED_ZERO",
+            "is_negated": True,
+            "is_plan_only": False,
+            "has_future_plan": False,
+            "has_active_deployment": False,
+            "has_achieved_metric": False,
+            "achieved_metrics": [],
+            "target_metrics": target_metrics,
+            "explanation": (
+                "Xác nhận chưa triển khai (VERIFIED_ZERO): Văn bản xác nhận tường minh doanh nghiệp "
+                "chưa triển khai hoặc chưa áp dụng nội dung này."
+            ),
+        }
+
+    if has_active_deployment:
+        if achieved_metrics:
+            return {
+                "modality": "ACHIEVED_QUANTITATIVE",
+                "max_score": 3,
+                "status_flag": "VERIFIED",
+                "evidence_state": "EVIDENCE_FOUND",
+                "is_negated": has_negation,
+                "is_plan_only": False,
+                "has_future_plan": has_future_plan,
+                "has_active_deployment": True,
+                "has_achieved_metric": True,
+                "achieved_metrics": achieved_metrics,
+                "target_metrics": target_metrics,
+                "explanation": (
+                    f"Đã triển khai vận hành thực tế kèm minh chứng định lượng đạt được "
+                    f"({', '.join(achieved_metrics[:3])})."
+                ),
+            }
+        return {
+            "modality": "DEPLOYED_PARTIAL",
+            "max_score": 2,
+            "status_flag": "VERIFIED",
+            "evidence_state": "EVIDENCE_FOUND",
+            "is_negated": has_negation,
+            "is_plan_only": False,
+            "has_future_plan": has_future_plan,
+            "has_active_deployment": True,
+            "has_achieved_metric": False,
+            "achieved_metrics": [],
+            "target_metrics": target_metrics,
+            "explanation": (
+                "Đã hoặc đang triển khai/vận hành thực tế (hoặc thử nghiệm/pilot), nhưng chưa có "
+                "minh chứng số liệu định lượng kết quả vận hành thực tế (METRIC_NUM)."
+            ),
+        }
+
+    if has_future_plan:
+        return {
+            "modality": "PLAN_ONLY",
+            "max_score": 1,
+            "status_flag": "VERIFIED",
+            "evidence_state": "EVIDENCE_FOUND",
+            "is_negated": has_negation,
+            "is_plan_only": True,
+            "has_future_plan": True,
+            "has_active_deployment": False,
+            "has_achieved_metric": False,
+            "achieved_metrics": [],
+            "target_metrics": target_metrics,
+            "explanation": (
+                "Mới ở mức kế hoạch / mục tiêu dự kiến (chưa có minh chứng kết quả đã thực hiện): "
+                "Văn bản mới dừng ở định hướng, lộ trình hoặc chỉ tiêu mục tiêu trong tương lai."
+            ),
+        }
+
+    if has_tech_or_org:
+        return {
+            "modality": "DEPLOYED_PARTIAL",
+            "max_score": 2,
+            "status_flag": "VERIFIED",
+            "evidence_state": "EVIDENCE_FOUND",
+            "is_negated": False,
+            "is_plan_only": False,
+            "has_future_plan": False,
+            "has_active_deployment": True,
+            "has_achieved_metric": False,
+            "achieved_metrics": [],
+            "target_metrics": target_metrics,
+            "explanation": (
+                "Đã ghi nhận hệ thống/bộ máy chuyên trách nhưng chưa công bố số liệu định lượng kết quả."
+            ),
+        }
+
+    return {
+        "modality": "NO_EVIDENCE",
+        "max_score": 0,
+        "status_flag": "NO_EVIDENCE",
+        "evidence_state": "NO_EVIDENCE",
+        "is_negated": False,
+        "is_plan_only": False,
+        "has_future_plan": False,
+        "has_active_deployment": False,
+        "has_achieved_metric": False,
+        "achieved_metrics": [],
+        "target_metrics": [],
+        "explanation": "Không tìm thấy minh chứng triển khai hay kế hoạch cụ thể.",
+    }
 
 
 def _score_indicator_local_builtin(
@@ -384,13 +808,15 @@ def _score_indicator_local_builtin(
 ) -> Dict[str, Any]:
     """
     Deterministic, rubric-verified local scoring engine (Layer 3 fallback / local_builtin).
-    Inspects the top retrieved chunk, extracts a verbatim evidence_quote, identifies
-    4-category NER entities, and assigns score 0, 1, 2, or 3 according to Decision 2158 rubric.
+    Inspects the top retrieved chunk, extracts a verbatim evidence_quote, classifies
+    sentence modality/temporality (`classify_evidence_modality`), and assigns score 0, 1, 2, or 3
+    according to Decision 2158 rubric without artificial floor boosting.
     """
     field_code = indicator["field_code"]
     field_name = indicator["field_name"]
 
     if not retrieved_chunks:
+        empty_rationale = f"Không tìm thấy đoạn văn bản nào trong báo cáo đề cập đến chỉ báo {field_code} ({field_name})."
         return {
             "field_code": field_code,
             "score_suggested": 0,
@@ -399,11 +825,14 @@ def _score_indicator_local_builtin(
             "chunk_id": "",
             "section_title": "",
             "source_chunk_text": "",
-            "detected_entities": {"TECH_SYS": [], "ORG_ROLE": [], "PLAN_KW": [], "METRIC_NUM": []},
+            "detected_entities": {"TECH_SYS": [], "ORG_ROLE": [], "PLAN_KW": [], "METRIC_NUM": [], "TARGET_NUM": []},
             "retrieval_score": 0.0,
-            "phobert_prob": 0.05,
+            "phobert_prob": 0.0,
             "pdf_page_quality": 1.0,
-            "rationale": f"Không tìm thấy đoạn văn bản nào trong báo cáo đề cập đến chỉ báo {field_code} ({field_name}).",
+            "evidence_modality": "NO_EVIDENCE",
+            "evidence_state": "NO_EVIDENCE",
+            "status_flag": "NO_EVIDENCE",
+            "rationale": empty_rationale,
         }
 
     best = retrieved_chunks[0]
@@ -411,9 +840,17 @@ def _score_indicator_local_builtin(
     sem_score = float(best.get("semantic_overlap_score", 0.0))
     phobert_prob = float(best.get("phobert_prob", 0.0))
     chunk_text = str(best.get("text", ""))
+    raw_page_qual = best.get("text_quality")
+    if raw_page_qual is None:
+        raw_page_qual = best.get("ocr_confidence")
+    pdf_page_quality = float(raw_page_qual) if raw_page_qual is not None else 1.0
 
     # Rule 0: No relevant evidence for this specific indicator
     if ret_score < 0.22 or sem_score < 0.12 or phobert_prob < 0.45:
+        no_ev_rationale = (
+            f"Chưa ghi nhận minh chứng trực tiếp cho {field_code} ({field_name}) trong báo cáo thường niên "
+            f"(độ khớp ngữ nghĩa RAG = {ret_score:.2f} < ngưỡng 0.22)."
+        )
         return {
             "field_code": field_code,
             "score_suggested": 0,
@@ -422,72 +859,86 @@ def _score_indicator_local_builtin(
             "chunk_id": "",
             "section_title": "",
             "source_chunk_text": "",
-            "detected_entities": {"TECH_SYS": [], "ORG_ROLE": [], "PLAN_KW": [], "METRIC_NUM": []},
+            "detected_entities": {"TECH_SYS": [], "ORG_ROLE": [], "PLAN_KW": [], "METRIC_NUM": [], "TARGET_NUM": []},
             "retrieval_score": round(ret_score, 4),
-            "phobert_prob": round(min(0.18, phobert_prob), 4),
-            "pdf_page_quality": float(best.get("ocr_confidence", 0.99)),
-            "rationale": (
-                f"Chưa ghi nhận minh chứng trực tiếp cho {field_code} ({field_name}) trong báo cáo thường niên "
-                f"(độ khớp ngữ nghĩa RAG = {ret_score:.2f} < ngưỡng 0.22)."
-            ),
+            "phobert_prob": round(phobert_prob, 4),
+            "pdf_page_quality": round(pdf_page_quality, 4),
+            "evidence_modality": "NO_EVIDENCE",
+            "evidence_state": "NO_EVIDENCE",
+            "status_flag": "NO_EVIDENCE",
+            "rationale": no_ev_rationale,
         }
 
     quote = _select_verbatim_evidence_quote(chunk_text, indicator, industry_id)
+    modality_info = classify_evidence_modality(quote)
+    modality = modality_info["modality"]
+    max_allowed_score = int(modality_info["max_score"])
+
     entities = extract_dti_entities(quote)
-    # Merge any additional entities from full chunk if quote missed header entities
     chunk_entities = best.get("detected_entities") or extract_dti_entities(chunk_text)
-    for k in ("TECH_SYS", "ORG_ROLE", "PLAN_KW", "METRIC_NUM"):
+    for k in ("TECH_SYS", "ORG_ROLE", "PLAN_KW", "TARGET_NUM"):
         merged = list(entities.get(k, []))
         for item in chunk_entities.get(k, []):
             if item.lower() not in {x.lower() for x in merged}:
                 merged.append(item)
         entities[k] = merged
 
+    # Strictly align METRIC_NUM vs TARGET_NUM with clause modality analysis
+    entities["METRIC_NUM"] = list(modality_info.get("achieved_metrics", []))
+    for t_item in modality_info.get("target_metrics", []):
+        if t_item.lower() not in {x.lower() for x in entities.get("TARGET_NUM", [])}:
+            entities.setdefault("TARGET_NUM", []).append(t_item)
+
     has_metric = len(entities["METRIC_NUM"]) > 0
     has_tech = len(entities["TECH_SYS"]) > 0
     has_org = len(entities["ORG_ROLE"]) > 0
-    has_plan = len(entities["PLAN_KW"]) > 0
 
-    norm_quote = _normalize_vi(quote)
-    norm_title = _normalize_vi(best.get("section_title", ""))
-    has_deploy_verb = any(v in norm_quote for v in DEPLOYMENT_VERBS)
-    is_future_plan_heading = any(
-        p in norm_title for p in ("định hướng", "kế hoạch", "lộ trình", "dự kiến")
-    ) and not ("phân bổ ngân sách" in norm_title and field_code == "ST2")
-    has_future_only = any(p in norm_quote for p in FUTURE_ONLY_PHRASES) and not has_deploy_verb
-
-    # Decision tree for Score 1, 2, 3
-    if (is_future_plan_heading or has_future_only) and not has_metric:
-        score = 1
-        plan_Preview = ", ".join(entities["PLAN_KW"][:3]) or "định hướng/kế hoạch"
+    if modality == "NEGATED":
+        score = 0
+        evidence_state = "VERIFIED_ZERO"
+        status_flag = "VERIFIED_ZERO"
         rationale = (
-            f"Mức 1 (Định hướng / Kế hoạch): Báo cáo mới đề cập ở mức độ kế hoạch/lộ trình cho {field_name} "
-            f"(Từ khóa kế hoạch: {plan_Preview}), chưa ghi nhận hệ thống vận hành hoàn chỉnh hoặc số liệu kết quả."
+            f"Mức 0 (Xác nhận chưa triển khai - VERIFIED_ZERO): Báo cáo xác nhận tường minh doanh nghiệp "
+            f"chưa triển khai {field_name} tại Trang {best.get('page_no')}."
         )
-    elif has_metric and (has_tech or has_org or has_deploy_verb):
-        score = 3
+    elif modality == "PLAN_ONLY":
+        score = 1
+        evidence_state = "EVIDENCE_FOUND"
+        status_flag = "VERIFIED"
+        plan_preview = ", ".join((entities.get("PLAN_KW", []) + entities.get("TARGET_NUM", []))[:3]) or "định hướng/kế hoạch"
+        rationale = (
+            f"Mức 1 (Định hướng / Kế hoạch): Mới ở mức kế hoạch / mục tiêu dự kiến (chưa có minh chứng kết quả đã thực hiện) "
+            f"cho {field_name} tại Trang {best.get('page_no')} ({plan_preview})."
+        )
+    elif modality == "ACHIEVED_QUANTITATIVE" and has_metric:
+        score = min(3, max_allowed_score)
+        evidence_state = "EVIDENCE_FOUND"
+        status_flag = "VERIFIED"
         metric_preview = ", ".join(entities["METRIC_NUM"][:3])
         sys_preview = ", ".join((entities["TECH_SYS"] + entities["ORG_ROLE"])[:3]) or "hệ thống số"
         rationale = (
             f"Mức 3 (Vận hành hiệu quả / Có minh chứng định lượng): Đã triển khai vận hành {sys_preview} "
             f"kèm minh chứng định lượng cụ thể ({metric_preview}) tại Trang {best.get('page_no')}."
         )
-    elif has_tech or has_org:
-        score = 2
-        sys_preview = ", ".join((entities["TECH_SYS"] + entities["ORG_ROLE"])[:3])
+    elif modality == "DEPLOYED_PARTIAL" or has_tech or has_org:
+        score = min(2, max_allowed_score) if max_allowed_score > 0 else 0
+        evidence_state = "EVIDENCE_FOUND" if score > 0 else "NO_EVIDENCE"
+        status_flag = "VERIFIED" if score > 0 else "NO_EVIDENCE"
+        sys_preview = ", ".join((entities["TECH_SYS"] + entities["ORG_ROLE"])[:3]) or field_name
         rationale = (
-            f"Mức 2 (Đang triển khai / Vận hành từng phần): Đã ghi nhận hệ thống/tổ chức ({sys_preview}) "
-            f"đang vận hành tại Trang {best.get('page_no')}, nhưng chưa công bố chỉ số đo lường định lượng (METRIC_NUM)."
+            f"Mức 2 (Đang triển khai / Vận hành từng phần): Đã ghi nhận triển khai/vận hành ({sys_preview}) "
+            f"tại Trang {best.get('page_no')}, nhưng chưa công bố chỉ số đo lường kết quả định lượng đã đạt (METRIC_NUM)."
         )
     else:
-        score = 1
+        score = min(1, max_allowed_score)
+        evidence_state = "EVIDENCE_FOUND" if score > 0 else "NO_EVIDENCE"
+        status_flag = "VERIFIED" if score > 0 else "NO_EVIDENCE"
         rationale = (
-            f"Mức 1 (Định hướng / Kế hoạch): Đề cập định hướng liên quan đến {field_name} tại Trang {best.get('page_no')}."
+            f"Mức 1 (Định hướng / Kế hoạch): Mới ở mức kế hoạch / mục tiêu dự kiến (chưa có minh chứng kết quả đã thực hiện) "
+            f"liên quan đến {field_name} tại Trang {best.get('page_no')}."
         )
 
-    # Boost retrieval confidence display when exact indicator section is matched
-    calibrated_ret_score = max(ret_score, 0.84) if sem_score >= 0.45 else max(ret_score, 0.72)
-
+    # Pass true, uninflated retrieval_score and phobert_prob without artificial floor boosting
     return {
         "field_code": field_code,
         "score_suggested": score,
@@ -497,9 +948,12 @@ def _score_indicator_local_builtin(
         "section_title": str(best.get("section_title", "")),
         "source_chunk_text": chunk_text,
         "detected_entities": entities,
-        "retrieval_score": round(min(0.98, calibrated_ret_score), 4),
-        "phobert_prob": round(max(0.85, phobert_prob), 4),
-        "pdf_page_quality": float(best.get("ocr_confidence", 0.99)),
+        "retrieval_score": round(ret_score, 4),
+        "phobert_prob": round(phobert_prob, 4),
+        "pdf_page_quality": round(pdf_page_quality, 4),
+        "evidence_modality": modality,
+        "evidence_state": evidence_state,
+        "status_flag": status_flag,
         "rationale": rationale,
     }
 
@@ -604,6 +1058,8 @@ def analyze_report_pipeline(
       3. Hybrid RAG retrieval for all 18 DTI indicators (`HybridRAGRetriever`)
       4. Multi-mode Rubric 0-3 scoring, verbatim quote extraction, AHP-Entropy weighting,
          and 4-factor Field & Report Reliability calculation (`R_k` and `R_report`).
+    If the document has 0 readable pages (`is_readable == False`), halts maturity scoring
+    and marks the report and all 18 indicators as `INSUFFICIENT_DATA`.
     """
     meta = metadata or {}
     ticker = str(meta.get("ticker") or "DN").strip().upper()
@@ -615,8 +1071,160 @@ def analyze_report_pipeline(
         industry_id = "NH"
     industry_name = INDUSTRIES[industry_id]
 
-    # Stage 1: Chunk pages
-    raw_chunks = chunk_report_pages(pages, report_id=report_id)
+    now_iso = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    pages_list = list(pages or [])
+
+    readable_pages: List[Dict[str, Any]] = []
+    unreadable_pages: List[Dict[str, Any]] = []
+    unreadable_page_numbers: List[int] = []
+    for idx, p in enumerate(pages_list):
+        p_no = int(p.get("page_no") or p.get("page_number") or (idx + 1))
+        p_readable = p.get("readable", p.get("is_readable", True))
+        p_text = str(p.get("clean_text") if p.get("clean_text") is not None else p.get("raw_text", "")).strip()
+        if p_readable is False or not p_text:
+            unreadable_pages.append(p)
+            unreadable_page_numbers.append(p_no)
+        else:
+            readable_pages.append(p)
+
+    # Also honor explicit metadata overrides if provided
+    if "unreadable_page_numbers" in meta and isinstance(meta["unreadable_page_numbers"], list):
+        for p_no in meta["unreadable_page_numbers"]:
+            if int(p_no) not in unreadable_page_numbers:
+                unreadable_page_numbers.append(int(p_no))
+    readable_pages_count = len(readable_pages)
+    unreadable_pages_count = max(len(unreadable_pages), int(meta.get("unreadable_pages_count", 0) or 0))
+
+    meta_readable_flag = meta.get("is_readable", meta.get("document_is_readable", None))
+    is_document_readable = (
+        (meta_readable_flag is not False)
+        and (len(pages_list) > 0)
+        and (readable_pages_count > 0)
+    )
+
+    corrupted_pages_count = sum(1 for p in pages_list if p.get("font_corrupted"))
+    legacy_repaired_spans = sum(int(p.get("legacy_font_repaired", 0) or 0) for p in pages_list)
+    avg_text_quality = (
+        round(sum(float(p.get("text_quality", 0.0 if p in unreadable_pages else 1.0)) for p in pages_list) / len(pages_list), 3)
+        if pages_list
+        else 0.0
+    )
+
+    # Handle Unreadable / Blank / Scan-without-OCR documents immediately (`INSUFFICIENT_DATA`)
+    if not is_document_readable:
+        combined_weights = compute_combined_weights_18(existing_reports_scores, alpha=0.5)
+        ahp_summary = compute_default_ahp_weights_18()
+        none_scores_map: Dict[str, Optional[float]] = {fc: None for fc in FIELD_CODES_18}
+        dti_ar_result = compute_dti_ar_score(none_scores_map, combined_weights=combined_weights)
+        insufficient_msg = (
+            "Không đủ dữ liệu: Tài liệu trống hoặc là bản scan ảnh/lỗi font chưa trích xuất được văn bản "
+            "(cần OCR hoặc rà soát thủ công)."
+        )
+
+        labeled_18_indicators: List[Dict[str, Any]] = []
+        for ind in INDICATORS_18:
+            fc = ind["field_code"]
+            w_info = combined_weights[fc]
+            rel_breakdown = compute_field_reliability(
+                field_code=fc,
+                score_suggested=None,
+                quote_text="",
+                source_chunk_text="",
+                detected_entities={"TECH_SYS": [], "ORG_ROLE": [], "PLAN_KW": [], "METRIC_NUM": [], "TARGET_NUM": []},
+                nlp_prob=0.0,
+                retrieval_sim=0.0,
+                pdf_page_quality=0.0,
+                evidence_state="INSUFFICIENT_DATA",
+                status_flag="INSUFFICIENT_DATA",
+            )
+            labeled_18_indicators.append(
+                {
+                    "field_code": fc,
+                    "pillar_code": ind["pillar_code"],
+                    "pillar_name": ind["pillar_name"],
+                    "field_name": ind["field_name"],
+                    "verification_question": ind.get("verification_question", ""),
+                    "ai_score": None,
+                    "expert_score": None,
+                    "score_suggested": None,
+                    "score_final": None,
+                    "maturity_label": "Chưa đủ dữ liệu (INSUFFICIENT_DATA)",
+                    "weight_ahp": w_info["weight_ahp"],
+                    "weight_entropy": w_info["weight_entropy"],
+                    "weight_combined": w_info["weight_combined"],
+                    "evidence_quote": "",
+                    "page_no": None,
+                    "chunk_id": "",
+                    "section_title": "",
+                    "rationale": insufficient_msg,
+                    "reasoning": insufficient_msg,
+                    "explanation": insufficient_msg,
+                    "detected_entities": {"TECH_SYS": [], "ORG_ROLE": [], "PLAN_KW": [], "METRIC_NUM": [], "TARGET_NUM": []},
+                    "retrieval_score": 0.0,
+                    "phobert_prob": 0.0,
+                    "quote_match_score": 0.0,
+                    "reliability_breakdown": rel_breakdown,
+                    "field_reliability_score": 0.0,
+                    "field_reliability_percent": 0.0,
+                    "evidence_modality": "INSUFFICIENT_DATA",
+                    "evidence_state": "INSUFFICIENT_DATA",
+                    "status_flag": "INSUFFICIENT_DATA",
+                    "expert_review_status": "PENDING",
+                }
+            )
+
+        report_rel = compute_report_reliability(labeled_18_indicators)
+        return {
+            "report_metadata": {
+                "report_id": report_id,
+                "ticker": ticker,
+                "company_name": company_name,
+                "industry_id": industry_id,
+                "industry_name": industry_name,
+                "fiscal_year": fiscal_year,
+                "analysis_status": "INSUFFICIENT_DATA",
+                "is_readable": False,
+                "document_is_readable": False,
+                "readable_pages_count": 0,
+                "unreadable_pages_count": len(pages_list),
+                "unreadable_page_numbers": unreadable_page_numbers,
+                "mode_used": "local_builtin",
+                "total_pages": len(pages_list),
+                "total_chunks": 0,
+                "relevant_chunks_count": 0,
+                "noise_chunks_count": 0,
+                "noise_reduction_percent": 0.0,
+                "corrupted_pages_count": corrupted_pages_count,
+                "legacy_repaired_spans": legacy_repaired_spans,
+                "avg_text_quality": avg_text_quality,
+                "analyzed_at": now_iso,
+            },
+            "dti_ar_result": dti_ar_result,
+            "reliability_summary": report_rel,
+            "overall_evaluation": {
+                "analysis_status": "INSUFFICIENT_DATA",
+                "dti_ar_score": None,
+                "dti_ar_score_100": None,
+                "dti_ar_score_3": None,
+                "maturity_level": dti_ar_result["maturity_level"],
+                "pillar_scores": dti_ar_result["pillar_scores"],
+                "report_reliability": 0.0,
+                "report_reliability_rate_percent": 0.0,
+                "reliability_grade": report_rel["reliability_grade"],
+                "faithfulness_quote_rate_percent": 0.0,
+                "faithfulness_score": 0.0,
+                "verified_count": 0,
+                "verified_fields_count": 0,
+                "fields_requiring_review": report_rel["fields_requiring_review"],
+                "ahp_consistency_cr": ahp_summary["max_cr"],
+            },
+            "labeled_18_indicators": labeled_18_indicators,
+            "filtered_chunks_preview": [],
+            "pillar_prompts_preview": {},
+        }
+
+    # Stage 1: Chunk readable pages
+    raw_chunks = chunk_report_pages(pages_list, report_id=report_id)
 
     # Stage 2: PhoBERT binary filter & NER extraction on every chunk
     phobert = PhoBERTFilter()
@@ -675,12 +1283,16 @@ def analyze_report_pipeline(
                 cand_score = int(ev.get("score_suggested", builtin_res["score_suggested"]))
                 cand_score = max(0, min(3, cand_score))
                 source_text = builtin_res.get("source_chunk_text", "")
-                # Verify LLM quote is faithful to source chunk; if hallucinated, use verbatim builtin quote
                 if cand_score > 0 and compute_quote_match_score(cand_quote, source_text) >= 0.85:
-                    builtin_res["score_suggested"] = cand_score
+                    mod_info = classify_evidence_modality(cand_quote)
+                    capped_score = min(cand_score, int(mod_info["max_score"]))
+                    builtin_res["score_suggested"] = capped_score
                     builtin_res["evidence_quote"] = cand_quote
                     builtin_res["detected_entities"] = extract_dti_entities(cand_quote)
-                    if ev.get("rationale"):
+                    builtin_res["evidence_modality"] = mod_info["modality"]
+                    builtin_res["evidence_state"] = mod_info["evidence_state"]
+                    builtin_res["status_flag"] = mod_info["status_flag"]
+                    if ev.get("rationale") and capped_score == cand_score:
                         builtin_res["rationale"] = str(ev["rationale"])
 
             raw_field_evals[fc] = builtin_res
@@ -698,12 +1310,25 @@ def analyze_report_pipeline(
     ahp_summary = compute_default_ahp_weights_18()
     dti_ar_result = compute_dti_ar_score(current_scores_map, combined_weights=combined_weights)
 
-    labeled_18_indicators: List[Dict[str, Any]] = []
+    labeled_18_indicators = []
     for ind in INDICATORS_18:
         fc = ind["field_code"]
         ev = raw_field_evals[fc]
         score_sugg = int(ev["score_suggested"])
         w_info = combined_weights[fc]
+        ev_state = str(ev.get("evidence_state") or ("NO_EVIDENCE" if score_sugg == 0 else "EVIDENCE_FOUND"))
+        ev_flag = str(ev.get("status_flag") or ev_state)
+        rationale_str = str(ev.get("rationale") or "")
+
+        # If the PDF had some unreadable image pages requiring OCR, any indicator without evidence
+        # must be flagged as NEEDS_REVIEW with a warning about the unreadable pages.
+        if ev_state == "NO_EVIDENCE" and unreadable_pages_count > 0:
+            ev_flag = "NEEDS_REVIEW"
+            pages_str = ", ".join(str(p) for p in unreadable_page_numbers[:8])
+            rationale_str = (
+                f"{rationale_str} Cảnh báo: Báo cáo có {unreadable_pages_count} trang ảnh scan/lỗi font "
+                f"(Trang {pages_str}) chưa trích xuất được văn bản (cần OCR hoặc rà soát thủ công)."
+            ).strip()
 
         rel_breakdown = compute_field_reliability(
             field_code=fc,
@@ -714,7 +1339,18 @@ def analyze_report_pipeline(
             nlp_prob=ev["phobert_prob"],
             retrieval_sim=ev["retrieval_score"],
             pdf_page_quality=ev["pdf_page_quality"],
+            evidence_state=ev_state,
+            status_flag=ev_flag,
         )
+
+        final_flag = rel_breakdown["status_flag"]
+        if ev_state == "NO_EVIDENCE" and unreadable_pages_count > 0:
+            final_flag = "NEEDS_REVIEW"
+        elif ev_state == "EVIDENCE_FOUND":
+            if rel_breakdown["field_reliability_score"] >= 0.70 and not ev.get("font_corrupted"):
+                final_flag = "VERIFIED"
+            elif final_flag == "VERIFIED" and rel_breakdown["field_reliability_score"] < 0.70:
+                final_flag = "NEEDS_REVIEW"
 
         labeled_18_indicators.append(
             {
@@ -723,6 +1359,8 @@ def analyze_report_pipeline(
                 "pillar_name": ind["pillar_name"],
                 "field_name": ind["field_name"],
                 "verification_question": ind.get("verification_question", ""),
+                "ai_score": score_sugg,
+                "expert_score": None,
                 "score_suggested": score_sugg,
                 "score_final": score_sugg,
                 "maturity_label": MATURITY_LABELS.get(score_sugg, "Mức 0 - Chưa đề cập"),
@@ -733,7 +1371,9 @@ def analyze_report_pipeline(
                 "page_no": ev["page_no"],
                 "chunk_id": ev["chunk_id"],
                 "section_title": ev["section_title"],
-                "rationale": ev["rationale"],
+                "rationale": rationale_str,
+                "reasoning": rationale_str,
+                "explanation": rationale_str,
                 "detected_entities": ev["detected_entities"],
                 "retrieval_score": ev["retrieval_score"],
                 "phobert_prob": ev["phobert_prob"],
@@ -741,20 +1381,14 @@ def analyze_report_pipeline(
                 "reliability_breakdown": rel_breakdown,
                 "field_reliability_score": rel_breakdown["field_reliability_score"],
                 "field_reliability_percent": rel_breakdown["field_reliability_percent"],
-                "status_flag": rel_breakdown["status_flag"],
-                "expert_review_status": "AI_SUGGESTED",
+                "evidence_modality": ev.get("evidence_modality", ev_state),
+                "evidence_state": rel_breakdown.get("evidence_state", ev_state),
+                "status_flag": final_flag,
+                "expert_review_status": "PENDING",
             }
         )
 
     report_rel = compute_report_reliability(labeled_18_indicators)
-
-    corrupted_pages_count = sum(1 for p in pages if p.get("font_corrupted"))
-    legacy_repaired_spans = sum(int(p.get("legacy_font_repaired", 0) or 0) for p in pages)
-    avg_text_quality = (
-        round(sum(float(p.get("text_quality", 1.0)) for p in pages) / len(pages), 3)
-        if pages
-        else 1.0
-    )
 
     # Prioritize clean DTI-relevant chunks first + sample noise chunks so Tab 3 shows crisp evidence
     clean_relevant = sorted(
@@ -795,7 +1429,7 @@ def analyze_report_pipeline(
             }
         )
 
-    now_iso = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    analysis_status = "PARTIAL_OCR_REQUIRED" if unreadable_pages_count > 0 else "COMPLETED"
 
     return {
         "report_metadata": {
@@ -805,8 +1439,14 @@ def analyze_report_pipeline(
             "industry_id": industry_id,
             "industry_name": industry_name,
             "fiscal_year": fiscal_year,
+            "analysis_status": analysis_status,
+            "is_readable": True,
+            "document_is_readable": True,
+            "readable_pages_count": readable_pages_count,
+            "unreadable_pages_count": unreadable_pages_count,
+            "unreadable_page_numbers": unreadable_page_numbers,
             "mode_used": actual_mode_used,
-            "total_pages": len(pages),
+            "total_pages": len(pages_list),
             "total_chunks": len(annotated_chunks),
             "relevant_chunks_count": len(relevant_chunks),
             "noise_chunks_count": noise_chunks_count,
@@ -816,14 +1456,21 @@ def analyze_report_pipeline(
             "avg_text_quality": avg_text_quality,
             "analyzed_at": now_iso,
         },
+        "dti_ar_result": dti_ar_result,
+        "reliability_summary": report_rel,
         "overall_evaluation": {
+            "analysis_status": analysis_status,
+            "dti_ar_score": dti_ar_result["dti_ar_score_100"],
             "dti_ar_score_100": dti_ar_result["dti_ar_score_100"],
             "dti_ar_score_3": dti_ar_result["dti_ar_score_3"],
             "maturity_level": dti_ar_result["maturity_level"],
             "pillar_scores": dti_ar_result["pillar_scores"],
+            "report_reliability": report_rel["report_reliability_rate_percent"],
             "report_reliability_rate_percent": report_rel["report_reliability_rate_percent"],
             "reliability_grade": report_rel["reliability_grade"],
             "faithfulness_quote_rate_percent": report_rel["faithfulness_quote_rate_percent"],
+            "faithfulness_score": report_rel.get("faithfulness_score"),
+            "verified_count": report_rel["verified_fields_count"],
             "verified_fields_count": report_rel["verified_fields_count"],
             "fields_requiring_review": report_rel["fields_requiring_review"],
             "ahp_consistency_cr": ahp_summary["max_cr"],

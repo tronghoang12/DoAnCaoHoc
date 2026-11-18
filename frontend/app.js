@@ -1,11 +1,12 @@
 /**
  * Frontend Application Logic for "AI BÁO CÁO CHUYỂN ĐỔI" (MP Transformation)
- * Connects to FastAPI endpoints for 18-indicator DTI scoring, PhoBERT + NER inspection,
+ * Connects to FastAPI/Starlette endpoints for 18-indicator DTI scoring, PhoBERT + NER inspection,
  * PDF quote verification modal, Expert HITL review, and Table 3.5 System Validation.
  */
 
 const state = {
   schema: null,
+  health: null,
   reportsSummary: [],
   currentReportId: null,
   currentReportDetail: null,
@@ -23,6 +24,51 @@ const PILLAR_NAMES = {
   DA: "6. Dữ liệu và tài sản thông tin",
 };
 
+const STATUS_FLAG_LABELS = {
+  VERIFIED: "Đủ minh chứng quy tắc",
+  VERIFIED_ZERO: "Xác nhận mức 0",
+  NEEDS_REVIEW: "Cần rà soát",
+  NO_EVIDENCE: "Không có minh chứng",
+  INSUFFICIENT_DATA: "Không đủ dữ liệu / Cần OCR",
+  SCORE_MISMATCH: "Lệch luật thực thể",
+  HALLUCINATION_RISK: "Cảnh báo trích dẫn",
+  LOW_CONF: "Độ tin cậy thấp",
+};
+
+const EXPERT_REVIEW_STATUS_LABELS = {
+  PENDING: "Chờ duyệt",
+  AI_SUGGESTED: "AI gợi ý (Chờ duyệt)",
+  ACCEPTED: "Chuyên gia đồng ý",
+  MODIFIED: "Chuyên gia chỉnh sửa",
+  REJECTED: "Chuyên gia bác bỏ",
+  INDEPENDENT_GOLD: "Nhãn chuẩn đối sánh",
+};
+
+const EMPTY_UPLOAD_ERROR_MSG =
+  "Bắt buộc phải tải lên tệp báo cáo (PDF/TXT) hoặc dán nội dung văn bản báo cáo. Hệ thống không tự tạo dữ liệu giả định.";
+
+const OFFLINE_FALLBACK_WARNING_MSG =
+  "Cảnh báo: Không kết nối được máy chủ Python Backend – đang chuyển sang chế độ Offline cục bộ.";
+
+function isValidNum(val) {
+  if (val === null || val === undefined || val === "" || typeof val === "boolean") {
+    return false;
+  }
+  const n = Number(val);
+  return Number.isFinite(n);
+}
+
+function fmtNum(val, digits = 4, fallback = "Chưa đủ dữ liệu") {
+  if (!isValidNum(val)) return fallback;
+  return Number(val).toFixed(digits);
+}
+
+function fmtPct(val, digits = 1, isRatio = false, fallback = "Chưa đủ dữ liệu") {
+  if (!isValidNum(val)) return fallback;
+  const n = isRatio ? Number(val) * 100 : Number(val);
+  return `${n.toFixed(digits)}%`;
+}
+
 function showToast(message) {
   const container = document.getElementById("toastContainer");
   if (!container) return;
@@ -32,7 +78,70 @@ function showToast(message) {
   container.appendChild(el);
   setTimeout(() => {
     el.remove();
-  }, 3600);
+  }, 4200);
+}
+
+window.showToast = showToast;
+
+function notifyOfflineFallback(customMsg) {
+  const msg = customMsg || OFFLINE_FALLBACK_WARNING_MSG;
+  const banner = document.getElementById("apiOfflineWarningBanner");
+  if (banner) {
+    banner.textContent = msg;
+    banner.classList.remove("hidden");
+  }
+  showToast(msg);
+  applyStandaloneModeUI(true);
+}
+
+window.notifyOfflineFallback = notifyOfflineFallback;
+
+function applyStandaloneModeUI(isStandalone) {
+  const standaloneNotice =
+    "Chế độ Standalone Offline: Chỉ chạy bộ phân tích cục bộ (cần khởi chạy Backend Python để gọi Ollama/OpenAI API)";
+  const statusEl = document.getElementById("systemStatusText");
+  const runtimeNoticeEl = document.getElementById("runtimeModeNotice");
+  const uploadNoticeEl = document.getElementById("uploadModeNotice");
+
+  if (isStandalone) {
+    if (statusEl) {
+      statusEl.textContent = "Chế độ Standalone Offline: Chỉ chạy bộ phân tích cục bộ";
+    }
+    if (runtimeNoticeEl) {
+      runtimeNoticeEl.textContent = standaloneNotice;
+    }
+    if (uploadNoticeEl) {
+      uploadNoticeEl.textContent = standaloneNotice;
+    }
+    ["aiModeSelector", "uploadMode"].forEach((selId) => {
+      const sel = document.getElementById(selId);
+      if (!sel) return;
+      sel.value = "local_builtin";
+      Array.from(sel.options).forEach((opt) => {
+        if (opt.value === "local_ollama" || opt.value === "online") {
+          opt.disabled = true;
+          if (!opt.textContent.includes("(Chỉ khi có Backend Python)")) {
+            opt.textContent = `${opt.textContent} (Chỉ khi có Backend Python)`;
+          }
+        }
+      });
+    });
+  } else if (state.health) {
+    const nlp = state.health.nlp_engine || {};
+    const fw = state.health.framework || "starlette-asgi";
+    const modelDesc =
+      nlp.model_name ||
+      "Rule-based Keyword + BM25 + Gazetteer NER (Chưa nạp checkpoint PhoBERT)";
+    if (statusEl) {
+      statusEl.textContent = `Backend Python (${fw}) — ${modelDesc}`;
+    }
+    if (runtimeNoticeEl) {
+      runtimeNoticeEl.textContent = `Động cơ NLP hiện hành: ${modelDesc}`;
+    }
+    if (uploadNoticeEl) {
+      uploadNoticeEl.textContent = `Động cơ NLP hiện hành: ${modelDesc}`;
+    }
+  }
 }
 
 function escapeHtml(str) {
@@ -59,15 +168,28 @@ async function fetchJson(url, options = {}) {
 
 async function initApp() {
   bindEvents();
+  const isStandalone = Boolean(
+    window.__STANDALONE_MODE__ === true || window.location.protocol === "file:"
+  );
+  if (isStandalone) {
+    applyStandaloneModeUI(true);
+  }
+
   try {
-    const [schema, reports, validation] = await Promise.all([
+    const [health, schema, reports, validation] = await Promise.all([
+      fetchJson("/api/health").catch(() => null),
       fetchJson("/api/schema"),
       fetchJson("/api/reports"),
       fetchJson("/api/validation-metrics"),
     ]);
+    state.health = health;
     state.schema = schema;
     state.reportsSummary = reports || [];
     state.validationMetrics = validation;
+
+    applyStandaloneModeUI(
+      Boolean(window.__STANDALONE_MODE__ === true || window.location.protocol === "file:")
+    );
 
     renderReportSelector();
     renderRubricAndWeightsTab();
@@ -117,9 +239,9 @@ function bindEvents() {
         state.currentReportDetail = updated;
         await refreshGlobalSummariesAndValidation();
         renderCurrentReportAllViews();
-        showToast("Đã cập nhật kết quả phân tích 18 nhãn DTI!");
+        showToast("Đã chạy lại pipeline phân tích 18 nhãn DTI (bảo toàn kết quả chuyên gia đã duyệt)!");
       } catch (err) {
-        showToast("Báo cáo tải lên đã được lưu sẵn trong cơ sở dữ liệu.");
+        showToast("Cảnh báo lỗi khi phân tích lại báo cáo: " + err.message);
       }
     });
   }
@@ -194,7 +316,9 @@ function renderReportSelector() {
   state.reportsSummary.forEach((r) => {
     const opt = document.createElement("option");
     opt.value = r.report_id;
-    opt.textContent = `[${r.industry_id}] ${r.ticker} (${r.fiscal_year}) — ${r.company_name} | DTI: ${Number(r.dti_ar_score).toFixed(1)} | R: ${Number(r.reliability_rate).toFixed(1)}%`;
+    const dtiStr = isValidNum(r.dti_ar_score) ? Number(r.dti_ar_score).toFixed(1) : "Chưa đủ DL";
+    const relStr = isValidNum(r.reliability_rate) ? `${Number(r.reliability_rate).toFixed(1)}%` : "Chưa đo";
+    opt.textContent = `[${r.industry_id}] ${r.ticker} (${r.fiscal_year}) — ${r.company_name} | DTI: ${dtiStr} | R: ${relStr}`;
     if (r.report_id === state.currentReportId) {
       opt.selected = true;
     }
@@ -246,27 +370,49 @@ function renderCurrentReportAllViews() {
   document.getElementById("metaIndustry").textContent =
     `${meta.industry_id || d.industry_id} — ${meta.industry_name || d.industry_name || ""}`;
   document.getElementById("metaYear").textContent = `Năm ${meta.fiscal_year || d.fiscal_year || 2024}`;
-  document.getElementById("metaPages").textContent = meta.total_pages || (d.pages || []).length || 0;
-  document.getElementById("metaChunks").textContent = meta.total_chunks || 0;
-  document.getElementById("metaRelevantChunks").textContent = meta.relevant_chunks_count || 0;
+  document.getElementById("metaPages").textContent = meta.total_pages ?? (d.pages || []).length ?? 0;
+  document.getElementById("metaChunks").textContent = meta.total_chunks ?? 0;
+  document.getElementById("metaRelevantChunks").textContent = meta.relevant_chunks_count ?? 0;
 
-  // 4 KPI Cards
-  const dtiScore = Number(overall.dti_ar_score_100 ?? d.dti_ar_score ?? 0);
-  const dtiFinal = Number(overall.dti_ar_score_final ?? dtiScore);
-  const relRate = Number(overall.report_reliability_rate_percent ?? d.reliability_rate ?? 0);
-  const faithRate = Number(overall.faithfulness_quote_rate_percent ?? d.faithfulness_rate ?? 100);
-  const verifiedCnt = Number(overall.verified_fields_count ?? indicators.length);
+  // 4 KPI Cards (strictly distinguish 0 from null/undefined)
+  const rawDti =
+    overall.dti_ar_score_100 !== undefined ? overall.dti_ar_score_100 : d.dti_ar_score;
+  const rawDtiFinal =
+    overall.dti_ar_score_final !== undefined ? overall.dti_ar_score_final : d.dti_ar_score_final;
+  const rawRelRate =
+    overall.report_reliability_rate_percent !== undefined
+      ? overall.report_reliability_rate_percent
+      : d.reliability_rate;
+  const rawFaithRate =
+    overall.faithfulness_quote_rate_percent !== undefined
+      ? overall.faithfulness_quote_rate_percent
+      : d.faithfulness_rate;
+  const verifiedCnt =
+    overall.verified_fields_count ??
+    overall.verified_count ??
+    indicators.filter((x) => x.status_flag === "VERIFIED" || x.status_flag === "VERIFIED_ZERO").length;
   const reviewList = overall.fields_requiring_review || [];
 
-  document.getElementById("kpiDtiScore").textContent = dtiScore.toFixed(2);
-  document.getElementById("kpiMaturityLevel").textContent = overall.maturity_level || d.maturity_level || "Mức 3";
-  document.getElementById("kpiFinalScoreSub").textContent = `Điểm sau xác nhận: ${dtiFinal.toFixed(2)} / 100`;
+  document.getElementById("kpiDtiScore").textContent = fmtNum(rawDti, 2, "Chưa đủ dữ liệu");
+  document.getElementById("kpiMaturityLevel").textContent =
+    overall.maturity_level || d.maturity_level || "Chưa đủ dữ liệu";
+  document.getElementById("kpiFinalScoreSub").textContent = isValidNum(rawDtiFinal)
+    ? `Điểm sau xác nhận: ${Number(rawDtiFinal).toFixed(2)} / 100`
+    : "Điểm sau xác nhận: Chờ chuyên gia duyệt";
 
-  document.getElementById("kpiReliabilityRate").textContent = relRate.toFixed(2);
-  document.getElementById("kpiReliabilityGrade").textContent = overall.reliability_grade || d.reliability_grade || "Hạng A";
+  document.getElementById("kpiReliabilityRate").textContent = fmtNum(rawRelRate, 2, "0.00");
+  document.getElementById("kpiReliabilityGrade").textContent =
+    overall.reliability_grade || d.reliability_grade || "Chưa đánh giá";
 
-  document.getElementById("kpiFaithfulnessRate").textContent = faithRate.toFixed(1);
-  document.getElementById("kpiVerifiedCount").textContent = verifiedCnt;
+  document.getElementById("kpiFaithfulnessRate").textContent = fmtNum(
+    rawFaithRate,
+    1,
+    "Chưa đủ dữ liệu"
+  );
+  document.getElementById("kpiVerifiedCount").textContent = isValidNum(verifiedCnt)
+    ? String(Number(verifiedCnt))
+    : "0";
+
   const revBadge = document.getElementById("kpiReviewNeededBadge");
   if (revBadge) {
     revBadge.textContent =
@@ -292,32 +438,46 @@ function renderPillarChart(overall, indicators) {
   const pillarOrder = ["CX", "ST", "IN", "OP", "CU", "DA"];
 
   pillarOrder.forEach((pCode) => {
-    let score100 = 0;
-    let score3 = 0;
+    let score100 = null;
+    let score3 = null;
     const pEntry = pillarScores[pCode];
-    if (typeof pEntry === "number") {
+    if (typeof pEntry === "number" && isValidNum(pEntry)) {
       score100 = pEntry <= 3.0 ? (pEntry / 3.0) * 100 : pEntry;
       score3 = (score100 / 100) * 3.0;
     } else if (pEntry && typeof pEntry === "object") {
-      score100 = Number(pEntry.score_100 ?? pEntry.score_pct ?? (Number(pEntry.score_3 || 0) / 3) * 100);
-      score3 = Number(pEntry.score_3 ?? pEntry.avg_score ?? (score100 / 100) * 3);
+      const s100Cand = pEntry.score_100 ?? pEntry.score_pct;
+      const s3Cand = pEntry.score_3 ?? pEntry.score_0_3 ?? pEntry.avg_score;
+      if (isValidNum(s100Cand)) {
+        score100 = Number(s100Cand);
+        score3 = isValidNum(s3Cand) ? Number(s3Cand) : (score100 / 100) * 3.0;
+      } else if (isValidNum(s3Cand)) {
+        score3 = Number(s3Cand);
+        score100 = (score3 / 3.0) * 100;
+      }
     } else {
-      const sub = indicators.filter((x) => x.pillar_code === pCode);
+      const sub = indicators.filter(
+        (x) => x.pillar_code === pCode && isValidNum(x.score_suggested ?? x.ai_score)
+      );
       if (sub.length > 0) {
-        score3 = sub.reduce((acc, x) => acc + Number(x.score_suggested || 0), 0) / sub.length;
+        score3 =
+          sub.reduce((acc, x) => acc + Number(x.score_suggested ?? x.ai_score), 0) / sub.length;
         score100 = (score3 / 3.0) * 100;
       }
     }
 
     const row = document.createElement("div");
     row.className = "pillar-bar-row";
+    const rightText = isValidNum(score100)
+      ? `<strong>${Number(score100).toFixed(1)}</strong> / 100 (${Number(score3).toFixed(2)} / 3.0)`
+      : `<span>Chưa đủ dữ liệu</span>`;
+    const fillPct = isValidNum(score100) ? Math.min(100, Math.max(0, Number(score100))) : 0;
     row.innerHTML = `
       <div class="pillar-bar-top">
         <span><strong>${pCode}</strong> — ${escapeHtml(PILLAR_NAMES[pCode] || pCode)}</span>
-        <span><strong>${score100.toFixed(1)}</strong> / 100 (${score3.toFixed(2)} / 3.0)</span>
+        <span>${rightText}</span>
       </div>
       <div class="pillar-track">
-        <div class="pillar-fill" style="width: ${Math.min(100, Math.max(2, score100))}%"></div>
+        <div class="pillar-fill" style="width: ${fillPct}%"></div>
       </div>
     `;
     container.appendChild(row);
@@ -331,8 +491,10 @@ function renderIndustryComparisonChart() {
 
   state.reportsSummary.forEach((r) => {
     const isCurrent = r.report_id === state.currentReportId;
-    const score = Number(r.dti_ar_score || 0);
-    const rel = Number(r.reliability_rate || 0);
+    const hasScore = isValidNum(r.dti_ar_score);
+    const score = hasScore ? Number(r.dti_ar_score) : 0;
+    const relStr = isValidNum(r.reliability_rate) ? `${Number(r.reliability_rate).toFixed(1)}%` : "Chưa đo";
+    const dtiStr = hasScore ? score.toFixed(1) : "Chưa đủ dữ liệu";
     const row = document.createElement("div");
     row.className = "pillar-bar-row";
     row.style.cursor = "pointer";
@@ -343,10 +505,10 @@ function renderIndustryComparisonChart() {
           <span class="badge ${isCurrent ? "badge-maturity" : "badge-info"}">${escapeHtml(r.industry_id)}</span>
           <strong>${escapeHtml(r.ticker)} (${r.fiscal_year})</strong> — ${escapeHtml(r.company_name)}
         </span>
-        <span>DTI: <strong>${score.toFixed(1)}</strong> | R: <strong>${rel.toFixed(1)}%</strong></span>
+        <span>DTI: <strong>${dtiStr}</strong> | R: <strong>${relStr}</strong></span>
       </div>
       <div class="pillar-track">
-        <div class="pillar-fill ${isCurrent ? "" : "pillar-fill-secondary"}" style="width: ${Math.min(100, Math.max(4, score))}%"></div>
+        <div class="pillar-fill ${isCurrent ? "" : "pillar-fill-secondary"}" style="width: ${Math.min(100, Math.max(0, score))}%"></div>
       </div>
     `;
     container.appendChild(row);
@@ -368,9 +530,16 @@ function renderEntityChipsHtml(entitiesDict) {
 }
 
 function getStatusBadgeClass(flag) {
-  if (flag === "VERIFIED") return "badge-success";
+  if (flag === "VERIFIED" || flag === "VERIFIED_ZERO") return "badge-success";
   if (flag === "NO_EVIDENCE") return "badge-info";
-  if (flag === "HALLUCINATION_RISK") return "badge-danger";
+  if (flag === "HALLUCINATION_RISK" || flag === "INSUFFICIENT_DATA") return "badge-danger";
+  return "badge-warning";
+}
+
+function getExpertStatusBadgeClass(status) {
+  if (status === "ACCEPTED" || status === "INDEPENDENT_GOLD") return "badge-success";
+  if (status === "MODIFIED") return "badge-info";
+  if (status === "REJECTED") return "badge-danger";
   return "badge-warning";
 }
 
@@ -391,22 +560,50 @@ function renderIndicatorsTable() {
   tbody.innerHTML = "";
   filtered.forEach((item) => {
     const fc = item.field_code;
-    const scoreAi = Number(item.score_suggested ?? 0);
-    const scoreFinal = Number(item.score_final ?? scoreAi);
-    const wComb = Number(item.weight_combined ?? 1 / 18);
-    const wAhp = Number(item.weight_ahp ?? 1 / 18);
-    const wEnt = Number(item.weight_entropy ?? 1 / 18);
+    const rawScoreAi = item.score_suggested !== undefined ? item.score_suggested : item.ai_score;
+    const hasScoreAi = isValidNum(rawScoreAi);
+    const scoreAi = hasScoreAi ? Number(rawScoreAi) : null;
 
-    const relScorePct = Number(item.field_reliability_score ?? 0) * 100;
+    const rawExpertScore = item.expert_score !== undefined ? item.expert_score : item.score_final;
+    const expertStatus = item.expert_review_status || "PENDING";
+    const isReviewedByExpert =
+      expertStatus === "ACCEPTED" ||
+      expertStatus === "MODIFIED" ||
+      expertStatus === "REJECTED" ||
+      expertStatus === "INDEPENDENT_GOLD";
+    const selectScoreVal =
+      isReviewedByExpert && isValidNum(rawExpertScore)
+        ? Number(rawExpertScore)
+        : hasScoreAi
+          ? scoreAi
+          : 0;
+
+    const wComb = isValidNum(item.weight_combined) ? Number(item.weight_combined) : 1 / 18;
+    const wAhp = isValidNum(item.weight_ahp) ? Number(item.weight_ahp) : 1 / 18;
+    const wEnt = isValidNum(item.weight_entropy) ? Number(item.weight_entropy) : 1 / 18;
+
+    const relScorePct = isValidNum(item.field_reliability_score)
+      ? Number(item.field_reliability_score) * 100
+      : 0.0;
     const rb = item.reliability_breakdown || {};
-    const vQuote = Number(rb.quote_match_score ?? 1.0);
-    const vRule = Number(rb.rubric_entity_consistency ?? 1.0);
-    const vNlp = Number(rb.nlp_retrieval_confidence ?? 0.9);
-    const vPdf = Number(rb.pdf_page_quality ?? 1.0);
+    const vQuoteStr = fmtPct(rb.quote_match_score, 0, true, "Chưa đo");
+    const vRuleStr = fmtPct(rb.rubric_entity_consistency, 0, true, "Chưa đo");
+    const vNlpStr = fmtPct(rb.nlp_retrieval_confidence, 0, true, "Chưa đo");
+    const vPdfStr = fmtPct(rb.pdf_page_quality, 0, true, "Chưa đo");
 
     const quote = item.evidence_quote || "";
     const pageNo = item.page_no;
-    const statusFlag = item.status_flag || "VERIFIED";
+    const statusFlag = item.status_flag || "NO_EVIDENCE";
+    const statusFlagLabel = STATUS_FLAG_LABELS[statusFlag] || statusFlag;
+    const expertStatusLabel = EXPERT_REVIEW_STATUS_LABELS[expertStatus] || expertStatus;
+
+    const reviewerName = item.reviewer_name || item.reviewed_by || "";
+    const reviewedAt = item.reviewed_at || "";
+    const reviewVersion = item.review_version;
+
+    const aiBadgeHtml = hasScoreAi
+      ? `<span class="score-badge score-${scoreAi}">Mức ${scoreAi} / 3</span>`
+      : `<span class="badge badge-danger">Chưa đủ dữ liệu</span>`;
 
     const tr = document.createElement("tr");
     tr.innerHTML = `
@@ -419,7 +616,7 @@ function renderIndicatorsTable() {
         <div class="rationale-text">${escapeHtml(item.pillar_name || PILLAR_NAMES[item.pillar_code] || "")}</div>
       </td>
       <td>
-        <span class="score-badge score-${scoreAi}">Mức ${scoreAi} / 3</span>
+        ${aiBadgeHtml}
         <div class="rationale-text" style="margin-top:4px;">${escapeHtml(item.maturity_label || "")}</div>
       </td>
       <td>
@@ -431,7 +628,13 @@ function renderIndicatorsTable() {
       </td>
       <td>
         <div class="quote-text-box ${quote ? "" : "quote-empty"}">
-          ${quote ? `&ldquo;${escapeHtml(quote)}&rdquo;` : "Không phát hiện bằng chứng đề cập trong Báo cáo thường niên (Gán Mức 0)."}
+          ${
+            quote
+              ? `&ldquo;${escapeHtml(quote)}&rdquo;`
+              : statusFlag === "INSUFFICIENT_DATA"
+                ? "Tài liệu trống hoặc chưa trích xuất được văn bản (Cần OCR / Rà soát thủ công)."
+                : "Không phát hiện bằng chứng đề cập trong Báo cáo thường niên (Gán Mức 0 - NO_EVIDENCE)."
+          }
         </div>
         ${item.rationale ? `<div class="rationale-text"><strong>Lập luận AI:</strong> ${escapeHtml(item.rationale)}</div>` : ""}
         ${renderEntityChipsHtml(item.detected_entities)}
@@ -449,17 +652,20 @@ function renderIndicatorsTable() {
       <td>
         <div class="rel-cell-box">
           <div class="rel-top-line">
-            <span>${relScorePct.toFixed(1)}%</span>
-            <span class="badge ${getStatusBadgeClass(statusFlag)}">${escapeHtml(statusFlag)}</span>
+            <span><strong>${relScorePct.toFixed(1)}%</strong></span>
+            <span class="badge ${getStatusBadgeClass(statusFlag)}" title="${escapeHtml(statusFlagLabel)}">${escapeHtml(statusFlag)}</span>
+          </div>
+          <div class="rationale-text" style="margin-bottom:4px;">
+            Kiểm chứng tự động: <strong>${escapeHtml(statusFlagLabel)}</strong>
           </div>
           <div class="pillar-track" style="height:8px;">
-            <div class="pillar-fill" style="width:${Math.min(100, relScorePct)}%;"></div>
+            <div class="pillar-fill" style="width:${Math.min(100, Math.max(0, relScorePct))}%;"></div>
           </div>
           <div class="rel-mini-bars">
-            Khớp câu gốc V_quote: <strong>${(vQuote * 100).toFixed(0)}%</strong> |
-            Luật NER V_rule: <strong>${(vRule * 100).toFixed(0)}%</strong><br/>
-            Độ tin cậy NLP V_nlp: <strong>${(vNlp * 100).toFixed(0)}%</strong> |
-            PDF V_pdf: <strong>${(vPdf * 100).toFixed(0)}%</strong>
+            V_quote: <strong>${vQuoteStr}</strong> |
+            V_rule: <strong>${vRuleStr}</strong><br/>
+            V_nlp: <strong>${vNlpStr}</strong> |
+            V_pdf: <strong>${vPdfStr}</strong>
           </div>
         </div>
       </td>
@@ -467,18 +673,31 @@ function renderIndicatorsTable() {
         <div class="review-cell-controls">
           <div class="review-row-inline">
             <select class="form-select form-select-sm expert-score-select" data-field="${escapeHtml(fc)}">
-              <option value="0" ${scoreFinal === 0 ? "selected" : ""}>0 - Chưa đề cập</option>
-              <option value="1" ${scoreFinal === 1 ? "selected" : ""}>1 - Kế hoạch</option>
-              <option value="2" ${scoreFinal === 2 ? "selected" : ""}>2 - Triển khai</option>
-              <option value="3" ${scoreFinal === 3 ? "selected" : ""}>3 - Hiệu quả + Số liệu</option>
+              <option value="0" ${selectScoreVal === 0 ? "selected" : ""}>0 - Chưa đề cập</option>
+              <option value="1" ${selectScoreVal === 1 ? "selected" : ""}>1 - Kế hoạch</option>
+              <option value="2" ${selectScoreVal === 2 ? "selected" : ""}>2 - Triển khai</option>
+              <option value="3" ${selectScoreVal === 3 ? "selected" : ""}>3 - Hiệu quả + Số liệu</option>
             </select>
             <button type="button" class="btn btn-primary btn-sm btn-save-single-review" data-field="${escapeHtml(fc)}">
               Lưu
             </button>
           </div>
-          <span class="rationale-text">
-            Trạng thái: <strong>${escapeHtml(item.expert_review_status || "VERIFIED")}</strong>
-          </span>
+          <div style="margin-top:4px;">
+            <span class="badge ${getExpertStatusBadgeClass(expertStatus)}">${escapeHtml(expertStatus)}</span>
+            <div class="rationale-text" style="margin-top:2px;">
+              Chuyên gia: <strong>${escapeHtml(expertStatusLabel)}</strong>
+              ${isReviewedByExpert && isValidNum(rawExpertScore) ? ` (Điểm: ${Number(rawExpertScore)}/3)` : " (Chưa chấm)"}
+            </div>
+            ${
+              reviewerName || reviewedAt || reviewVersion
+                ? `<div class="rationale-text" style="font-size:11px; color:#64748b;">
+                     ${reviewerName ? `Người duyệt: ${escapeHtml(reviewerName)}` : ""}
+                     ${reviewVersion ? ` | v${escapeHtml(reviewVersion)}` : ""}
+                     ${reviewedAt ? `<br/>Lúc: ${escapeHtml(reviewedAt)}` : ""}
+                   </div>`
+                : ""
+            }
+          </div>
         </div>
       </td>
     `;
@@ -503,7 +722,10 @@ function renderIndicatorsTable() {
       if (!sel) return;
       const newScore = Number(sel.value);
       const ind = indicators.find((x) => x.field_code === fc);
-      const action = newScore === Number(ind?.score_suggested ?? 0) ? "accept" : "modify";
+      const aiSc = isValidNum(ind?.score_suggested ?? ind?.ai_score)
+        ? Number(ind?.score_suggested ?? ind?.ai_score)
+        : 0;
+      const action = newScore === aiSc ? "accept" : "modify";
       await submitExpertReviews([
         {
           field_code: fc,
@@ -524,7 +746,10 @@ async function saveAllExpertReviews() {
     const fc = sel.dataset.field;
     const newScore = Number(sel.value);
     const ind = indicators.find((x) => x.field_code === fc);
-    const action = newScore === Number(ind?.score_suggested ?? 0) ? "accept" : "modify";
+    const aiSc = isValidNum(ind?.score_suggested ?? ind?.ai_score)
+      ? Number(ind?.score_suggested ?? ind?.ai_score)
+      : 0;
+    const action = newScore === aiSc ? "accept" : "modify";
     reviews.push({
       field_code: fc,
       score_final: newScore,
@@ -537,6 +762,9 @@ async function saveAllExpertReviews() {
 
 async function submitExpertReviews(reviews) {
   if (!state.currentReportId || !reviews.length) return;
+  const reviewerName =
+    (document.getElementById("reviewerNameInput")?.value || "").trim() ||
+    "Chuyên gia đánh giá";
   try {
     const updated = await fetchJson(
       `/api/reports/${encodeURIComponent(state.currentReportId)}/review`,
@@ -544,7 +772,7 @@ async function submitExpertReviews(reviews) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          reviewer_name: "Chuyên gia MP Transformation",
+          reviewer_name: reviewerName,
           reviews,
         }),
       }
@@ -552,7 +780,7 @@ async function submitExpertReviews(reviews) {
     state.currentReportDetail = updated;
     await refreshGlobalSummariesAndValidation();
     renderCurrentReportAllViews();
-    showToast(`Đã lưu xác nhận chuyên gia và cập nhật trọng số Entropy & kiểm định Bảng 3.5!`);
+    showToast(`Đã lưu xác nhận của "${reviewerName}" và cập nhật trọng số Entropy & kiểm định Bảng 3.5!`);
   } catch (err) {
     showToast("Lỗi lưu đánh giá chuyên gia: " + err.message);
   }
@@ -601,7 +829,6 @@ function openPageModal(pageNo, quoteText, indicatorItem) {
     matchBadge.textContent = "Khớp nguyên văn 100% (Substring Verified)";
     matchBadge.className = "badge badge-success";
   } else if (quoteText) {
-    // Try highlighting first 45 chars if whitespace differs slightly
     const snippet = quoteText.slice(0, 45).trim();
     const idx = snippet ? rawPageText.indexOf(snippet) : -1;
     if (idx >= 0) {
@@ -636,23 +863,26 @@ function renderFieldReliabilityChart(indicators) {
   container.innerHTML = "";
 
   indicators.forEach((item) => {
-    const relPct = Number(item.field_reliability_score ?? 0) * 100;
+    const relPct = isValidNum(item.field_reliability_score)
+      ? Number(item.field_reliability_score) * 100
+      : 0.0;
     const rb = item.reliability_breakdown || {};
+    const statusFlag = item.status_flag || "NO_EVIDENCE";
     const div = document.createElement("div");
     div.className = "field-rel-item";
     div.innerHTML = `
       <div class="pillar-bar-top">
         <span><strong>${escapeHtml(item.field_code)}</strong> — ${escapeHtml(item.field_name)}</span>
-        <span class="badge ${getStatusBadgeClass(item.status_flag)}">${relPct.toFixed(1)}%</span>
+        <span class="badge ${getStatusBadgeClass(statusFlag)}">${relPct.toFixed(1)}% (${escapeHtml(statusFlag)})</span>
       </div>
       <div class="pillar-track" style="margin:6px 0;">
-        <div class="pillar-fill" style="width:${Math.min(100, relPct)}%;"></div>
+        <div class="pillar-fill" style="width:${Math.min(100, Math.max(0, relPct))}%;"></div>
       </div>
       <div style="font-size:11.5px; color:#475569; display:flex; justify-content:space-between;">
-        <span>V_quote: ${(Number(rb.quote_match_score ?? 1) * 100).toFixed(0)}%</span>
-        <span>V_rule: ${(Number(rb.rubric_entity_consistency ?? 1) * 100).toFixed(0)}%</span>
-        <span>V_nlp: ${(Number(rb.nlp_retrieval_confidence ?? 0.9) * 100).toFixed(0)}%</span>
-        <span>V_pdf: ${(Number(rb.pdf_page_quality ?? 1) * 100).toFixed(0)}%</span>
+        <span>V_quote: ${fmtPct(rb.quote_match_score, 0, true, "Chưa đo")}</span>
+        <span>V_rule: ${fmtPct(rb.rubric_entity_consistency, 0, true, "Chưa đo")}</span>
+        <span>V_nlp: ${fmtPct(rb.nlp_retrieval_confidence, 0, true, "Chưa đo")}</span>
+        <span>V_pdf: ${fmtPct(rb.pdf_page_quality, 0, true, "Chưa đo")}</span>
       </div>
     `;
     container.appendChild(div);
@@ -666,69 +896,101 @@ function renderValidationMetricsTab() {
   const tbody = document.getElementById("validationTable35Body");
   if (tbody) {
     const pb = v.phobert_metrics || {};
-    const ahpCr = v.ahp_cr_summary?.pillar_matrix_cr ?? 0.02;
+    const ahpCr = v.ahp_cr_summary?.pillar_matrix_cr;
+    const cronbachVal = v.cronbach_alpha;
+    const kappaVal =
+      v.cohen_kappa_weighted !== undefined ? v.cohen_kappa_weighted : v.cohen_kappa_w;
+    const spearmanVal = v.spearman_rho;
+    const maeVal = v.mae !== undefined ? v.mae : v.mae_score;
+    const f1Val = pb.f1_score !== undefined ? pb.f1_score : pb.f1;
+    const precVal = pb.precision;
+    const recVal = pb.recall;
+    const faithVal =
+      v.faithfulness_rate_avg !== undefined ? v.faithfulness_rate_avg : v.faithfulness_score;
+
+    const f1ActualText = isValidNum(f1Val)
+      ? `${fmtPct(f1Val, 2, true)} (P=${fmtPct(precVal, 1, true, "Chưa đo")}, R=${fmtPct(recVal, 1, true, "Chưa đo")})`
+      : "Chưa đủ dữ liệu";
+
     const rows = [
       {
         tier: "Tầng 1: Độ tin cậy nội tại Thang đo 18 Chỉ báo",
         name: "Hệ số Tin cậy Nội tại Cronbach's Alpha toàn thang đo",
         symbol: "α (Cronbach's Alpha)",
         threshold: "α ≥ 0.70 (Chuẩn Nunnally & Bernstein)",
-        actual: Number(v.cronbach_alpha).toFixed(4),
-        pass: Number(v.cronbach_alpha) >= 0.70,
+        actual: fmtNum(cronbachVal, 4),
+        hasData: isValidNum(cronbachVal),
+        pass: isValidNum(cronbachVal) && Number(cronbachVal) >= 0.70,
       },
       {
         tier: "Tầng 1: Độ nhất quán Trọng số Chuyên gia AHP",
         name: "Tỷ số Nhất quán Ma trận So sánh Cặp 06 Trụ cột (Saaty)",
         symbol: "CR = CI / RI",
         threshold: "CR < 0.10 (10%)",
-        actual: Number(ahpCr).toFixed(4),
-        pass: Number(ahpCr) < 0.10,
+        actual: fmtNum(ahpCr, 4),
+        hasData: isValidNum(ahpCr),
+        pass: isValidNum(ahpCr) && Number(ahpCr) < 0.10,
       },
       {
         tier: "Tầng 2: Độ đồng thuận Chuyên gia – AI (HITL)",
         name: "Hệ số Đồng thuận Cohen's Kappa có trọng số bậc hai",
         symbol: "κ_w (Quadratic Weighted Kappa)",
         threshold: "κ_w ≥ 0.70 (Đồng thuận cao)",
-        actual: Number(v.cohen_kappa_weighted).toFixed(4),
-        pass: Number(v.cohen_kappa_weighted) >= 0.70,
+        actual: fmtNum(kappaVal, 4),
+        hasData: isValidNum(kappaVal),
+        pass: isValidNum(kappaVal) && Number(kappaVal) >= 0.70,
       },
       {
         tier: "Tầng 2: Tương quan Thứ hạng Điểm DTI_AR",
         name: "Hệ số Tương quan Hạng Spearman giữa AI và Chuyên gia",
         symbol: "ρ (Spearman's Rank Correlation)",
         threshold: "ρ ≥ 0.80",
-        actual: Number(v.spearman_rho).toFixed(4),
-        pass: Number(v.spearman_rho) >= 0.80,
+        actual: fmtNum(spearmanVal, 4),
+        hasData: isValidNum(spearmanVal),
+        pass: isValidNum(spearmanVal) && Number(spearmanVal) >= 0.80,
       },
       {
         tier: "Tầng 2: Sai số Tuyệt đối Trung bình Chấm điểm (0–3)",
         name: "Sai số Tuyệt đối Trung bình trên 18 chỉ báo DTI",
         symbol: "MAE (Mean Absolute Error)",
         threshold: "MAE ≤ 0.35 điểm",
-        actual: Number(v.mae).toFixed(4),
-        pass: Number(v.mae) <= 0.35,
+        actual: fmtNum(maeVal, 4),
+        hasData: isValidNum(maeVal),
+        pass: isValidNum(maeVal) && Number(maeVal) <= 0.35,
       },
       {
         tier: "Tầng 3: Hiệu năng Mô hình NLP & Chống Ảo giác",
         name: "Điểm F1-Score Tầng Lọc PhoBERT (Phân loại câu CĐS vs Nhiễu)",
         symbol: "F1-Score (PhoBERT Filter)",
         threshold: "F1 ≥ 85.0% (0.85)",
-        actual: `${(Number(pb.f1_score || 0.9) * 100).toFixed(2)}% (P=${(Number(pb.precision || 0.9) * 100).toFixed(1)}%, R=${(Number(pb.recall || 0.9) * 100).toFixed(1)}%)`,
-        pass: Number(pb.f1_score || 0.9) >= 0.85,
+        actual: f1ActualText,
+        hasData: isValidNum(f1Val),
+        pass: isValidNum(f1Val) && Number(f1Val) >= 0.85,
       },
       {
         tier: "Tầng 3: Độ trung thực Trích dẫn Nguyên văn PDF",
         name: "Tỷ lệ Trích dẫn Nguyên văn (Faithfulness Rate) toàn hệ thống",
         symbol: "Faithfulness (%)",
         threshold: "≥ 90.0%",
-        actual: `${Number(v.faithfulness_rate_avg || 100).toFixed(2)}%`,
-        pass: Number(v.faithfulness_rate_avg || 100) >= 90.0,
+        actual: fmtPct(faithVal, 2, false),
+        hasData: isValidNum(faithVal),
+        pass: isValidNum(faithVal) && Number(faithVal) >= 90.0,
       },
     ];
 
     tbody.innerHTML = rows
-      .map(
-        (r) => `
+      .map((r) => {
+        const badgeCls = !r.hasData
+          ? "badge-warning"
+          : r.pass
+            ? "badge-success"
+            : "badge-danger";
+        const badgeTxt = !r.hasData
+          ? "CHƯA ĐỦ DỮ LIỆU"
+          : r.pass
+            ? "✓ ĐẠT CHUẨN ĐỀ ÁN"
+            : "CẦN HIỆU CHỈNH";
+        return `
       <tr>
         <td><strong>${escapeHtml(r.tier)}</strong></td>
         <td>${escapeHtml(r.name)}</td>
@@ -736,13 +998,13 @@ function renderValidationMetricsTab() {
         <td><strong>${escapeHtml(r.threshold)}</strong></td>
         <td><strong style="color:#1d4ed8; font-size:14px;">${escapeHtml(r.actual)}</strong></td>
         <td>
-          <span class="badge ${r.pass ? "badge-success" : "badge-danger"}">
-            ${r.pass ? "✓ ĐẠT CHUẨN ĐỀ ÁN" : "CẦN HIỆU CHỈNH"}
+          <span class="badge ${badgeCls}">
+            ${badgeTxt}
           </span>
         </td>
       </tr>
-    `
-      )
+    `;
+      })
       .join("");
   }
 
@@ -751,16 +1013,23 @@ function renderValidationMetricsTab() {
   if (corrGrid) {
     const corrs = v.item_total_correlations || {};
     corrGrid.innerHTML = Object.entries(corrs)
-      .map(
-        ([fc, val]) => `
+      .map(([fc, val]) => {
+        const hasVal = isValidNum(val);
+        const cls = !hasVal
+          ? "badge badge-info"
+          : Number(val) >= 0.3
+            ? "badge badge-success"
+            : "badge badge-warning";
+        const text = hasVal ? `r = ${Number(val).toFixed(3)}` : "Chưa đủ dữ liệu";
+        return `
       <div class="corr-chip">
         <strong>${escapeHtml(fc)}</strong>
-        <span class="${Number(val) >= 0.3 ? "badge badge-success" : "badge badge-warning"}">
-          r = ${Number(val).toFixed(3)}
+        <span class="${cls}">
+          ${text}
         </span>
       </div>
-    `
-      )
+    `;
+      })
       .join("");
   }
 
@@ -782,18 +1051,24 @@ function renderValidationMetricsTab() {
         </thead>
         <tbody>
           ${list
-            .map(
-              (item) => `
+            .map((item) => {
+              const aiStr = fmtNum(item.dti_ar_ai, 2, "Chưa đủ DL");
+              const expStr = fmtNum(item.dti_ar_expert, 2, "Chờ chuyên gia duyệt");
+              const matchStr = isValidNum(item.exact_match_count)
+                ? `${item.exact_match_count} / ${item.reviewed_fields_count || 18} nhãn`
+                : "Chờ duyệt";
+              const relStr = fmtPct(item.reliability_rate, 1, false, "0.0%");
+              return `
             <tr>
               <td><strong>${escapeHtml(item.ticker)} (${item.fiscal_year})</strong></td>
               <td>${escapeHtml(item.industry_id)}</td>
-              <td>${Number(item.dti_ar_ai).toFixed(2)}</td>
-              <td>${Number(item.dti_ar_expert).toFixed(2)}</td>
-              <td><span class="badge badge-success">${item.exact_match_count} / 18 nhãn</span></td>
-              <td><strong>${Number(item.reliability_rate).toFixed(1)}%</strong></td>
+              <td>${escapeHtml(aiStr)}</td>
+              <td>${escapeHtml(expStr)}</td>
+              <td><span class="badge ${isValidNum(item.exact_match_count) ? "badge-success" : "badge-warning"}">${escapeHtml(matchStr)}</span></td>
+              <td><strong>${escapeHtml(relStr)}</strong></td>
             </tr>
-          `
-            )
+          `;
+            })
             .join("")}
         </tbody>
       </table>
@@ -806,8 +1081,8 @@ function renderNerInspectorTab() {
   if (!d) return;
 
   const meta = d.report_metadata || {};
-  const totalChunks = Number(meta.total_chunks || 0);
-  const relChunks = Number(meta.relevant_chunks_count || 0);
+  const totalChunks = isValidNum(meta.total_chunks) ? Number(meta.total_chunks) : 0;
+  const relChunks = isValidNum(meta.relevant_chunks_count) ? Number(meta.relevant_chunks_count) : 0;
   const noisePct = totalChunks > 0 ? Math.max(0, ((totalChunks - relChunks) / totalChunks) * 100) : 0;
 
   document.getElementById("nerTotalChunks").textContent = totalChunks;
@@ -816,17 +1091,21 @@ function renderNerInspectorTab() {
     `Đã loại bỏ ${noisePct.toFixed(1)}% phân đoạn nhiễu kế toán/thủ tục`;
 
   const pb = state.validationMetrics?.phobert_metrics || {};
-  if (pb.f1_score) {
-    document.getElementById("nerPhobertF1").textContent = (Number(pb.f1_score) * 100).toFixed(1);
+  const f1Val = pb.f1_score !== undefined ? pb.f1_score : pb.f1;
+  if (isValidNum(f1Val)) {
+    document.getElementById("nerPhobertF1").textContent = (Number(f1Val) * 100).toFixed(1);
     document.getElementById("nerPhobertPrSub").textContent =
-      `Precision: ${(Number(pb.precision || 0.9) * 100).toFixed(1)}% | Recall: ${(Number(pb.recall || 0.9) * 100).toFixed(1)}%`;
+      `Precision: ${fmtPct(pb.precision, 1, true, "Chưa đo")} | Recall: ${fmtPct(pb.recall, 1, true, "Chưa đo")}`;
+  } else {
+    document.getElementById("nerPhobertF1").textContent = "Chưa đo";
+    document.getElementById("nerPhobertPrSub").textContent = "Precision: Chưa đo | Recall: Chưa đo";
   }
 
   const bannerEl = document.getElementById("nerFontWarningBanner");
   if (bannerEl) {
     const corruptedPages = Number(meta.corrupted_pages_count || 0);
     const repairedSpans = Number(meta.legacy_repaired_spans || 0);
-    const avgQuality = meta.avg_text_quality !== undefined ? Number(meta.avg_text_quality) : 1.0;
+    const avgQuality = isValidNum(meta.avg_text_quality) ? Number(meta.avg_text_quality) : 1.0;
     const warningMsg = meta.font_warning || "";
     if (warningMsg) {
       bannerEl.textContent = warningMsg;
@@ -855,7 +1134,8 @@ function renderNerInspectorTab() {
   const chunks = d.filtered_chunks_preview || [];
 
   const filtered = chunks.filter((c) => {
-    const prob = Number(c.relevance_prob ?? c.phobert_prob ?? 0.85) * 100;
+    const rawProb = c.relevance_prob !== undefined ? c.relevance_prob : c.phobert_prob;
+    const prob = isValidNum(rawProb) ? Number(rawProb) * 100 : 0.0;
     const isRel = c.is_dti_relevant !== undefined ? Boolean(c.is_dti_relevant) : prob >= 50;
     if (relFilter === "relevant" && !isRel) return false;
     if (relFilter === "noise" && isRel) return false;
@@ -867,8 +1147,12 @@ function renderNerInspectorTab() {
 
   tbody.innerHTML = filtered
     .map((c) => {
-      const prob = Number(c.relevance_prob ?? c.phobert_prob ?? 0.85) * 100;
-      const isRel = c.is_dti_relevant !== undefined ? Boolean(c.is_dti_relevant) : prob >= 50;
+      const rawProb = c.relevance_prob !== undefined ? c.relevance_prob : c.phobert_prob;
+      const probStr = isValidNum(rawProb) ? `${(Number(rawProb) * 100).toFixed(1)}%` : "Chưa đo";
+      const isRel =
+        c.is_dti_relevant !== undefined
+          ? Boolean(c.is_dti_relevant)
+          : isValidNum(rawProb) && Number(rawProb) >= 0.5;
       const entities = c.detected_entities || c.entities || {};
       return `
       <tr>
@@ -879,7 +1163,7 @@ function renderNerInspectorTab() {
           </button>
         </td>
         <td>
-          <strong>${prob.toFixed(1)}%</strong>
+          <strong>${probStr}</strong>
           <div style="margin-top:4px;">
             <span class="badge ${isRel ? "badge-success" : "badge-info"}">
               ${isRel ? "DTI Relevant (1)" : "Nhiễu kế toán (0)"}
@@ -914,9 +1198,9 @@ function renderRubricAndWeightsTab() {
       .map((ind) => {
         const fc = ind.field_code;
         const wObj = combinedMap[fc] || {};
-        const wAhp = Number(wObj.weight_ahp ?? 1 / 18) * 100;
-        const wEnt = Number(wObj.weight_entropy ?? 1 / 18) * 100;
-        const wComb = Number(wObj.weight_combined ?? 1 / 18) * 100;
+        const wAhp = (isValidNum(wObj.weight_ahp) ? Number(wObj.weight_ahp) : 1 / 18) * 100;
+        const wEnt = (isValidNum(wObj.weight_entropy) ? Number(wObj.weight_entropy) : 1 / 18) * 100;
+        const wComb = (isValidNum(wObj.weight_combined) ? Number(wObj.weight_combined) : 1 / 18) * 100;
         return `
         <div class="weight-item-card">
           <div style="display:flex; justify-content:space-between; font-weight:700; margin-bottom:6px;">
@@ -940,9 +1224,9 @@ function renderRubricAndWeightsTab() {
       .map((ind) => {
         const fc = ind.field_code;
         const wObj = combinedMap[fc] || {};
-        const wAhp = Number(wObj.weight_ahp ?? 1 / 18) * 100;
-        const wEnt = Number(wObj.weight_entropy ?? 1 / 18) * 100;
-        const wComb = Number(wObj.weight_combined ?? 1 / 18) * 100;
+        const wAhp = (isValidNum(wObj.weight_ahp) ? Number(wObj.weight_ahp) : 1 / 18) * 100;
+        const wEnt = (isValidNum(wObj.weight_entropy) ? Number(wObj.weight_entropy) : 1 / 18) * 100;
+        const wComb = (isValidNum(wObj.weight_combined) ? Number(wObj.weight_combined) : 1 / 18) * 100;
         const rub = ind.rubric || {};
         return `
         <tr>
@@ -975,6 +1259,19 @@ async function handleUploadSubmit(e) {
   e.preventDefault();
   const submitBtn = document.getElementById("btnSubmitUpload");
   const form = e.target;
+  const fileInput = document.getElementById("uploadFile");
+  const rawTextInput = document.getElementById("uploadRawText");
+
+  const hasFile = Boolean(
+    fileInput && fileInput.files && fileInput.files.length > 0 && fileInput.files[0].size > 0
+  );
+  const hasRawText = Boolean(rawTextInput && String(rawTextInput.value || "").trim().length > 0);
+
+  if (!hasFile && !hasRawText) {
+    showToast(EMPTY_UPLOAD_ERROR_MSG);
+    return;
+  }
+
   const formData = new FormData(form);
 
   try {
@@ -987,8 +1284,12 @@ async function handleUploadSubmit(e) {
       body: formData,
     });
     if (!resp.ok) {
-      const err = await resp.json();
-      throw new Error(err.detail || "Lỗi phân tích báo cáo tải lên.");
+      let errMsg = "Lỗi phân tích báo cáo tải lên.";
+      try {
+        const err = await resp.json();
+        errMsg = err.detail || errMsg;
+      } catch (_) {}
+      throw new Error(errMsg);
     }
     const analyzed = await resp.json();
     document.getElementById("uploadReportModal")?.classList.add("hidden");
@@ -997,7 +1298,12 @@ async function handleUploadSubmit(e) {
     await refreshGlobalSummariesAndValidation();
     await loadReportDetail(analyzed.report_id);
     const metaInfo = analyzed.report_metadata || {};
-    if (metaInfo.font_warning) {
+    if (metaInfo.analysis_status === "INSUFFICIENT_DATA") {
+      showToast(
+        metaInfo.font_warning ||
+          "Cảnh báo: Tài liệu không đủ dữ liệu văn bản đọc được (INSUFFICIENT_DATA — cần OCR hoặc rà soát thủ công)."
+      );
+    } else if (metaInfo.font_warning) {
       showToast(metaInfo.font_warning);
     } else if (Number(metaInfo.corrupted_pages_count || 0) > 0) {
       showToast(`Đã phân tích ${analyzed.company_name} (${analyzed.fiscal_year}) — Đã tự động lọc ${metaInfo.corrupted_pages_count} trang PDF lỗi font/scan.`);
