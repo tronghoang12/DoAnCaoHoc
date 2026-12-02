@@ -41,38 +41,67 @@ Phần mềm **"AI Báo Cáo Chuyển Đổi"** được thiết kế và phát 
 
 ---
 
-## 3. Cấu trúc Thư mục Dự án
+## 3. Cấu trúc Thư mục Dự án (Kiến trúc Module hóa)
 
 ```text
-├── app.py                          # Máy chủ ASGI (Starlette / FastAPI) & RESTful API Endpoints
-├── build_package.py                # Đóng gói Standalone HTML & gói zip nộp GVHD (kèm tests/ & ml_pipeline/)
-├── desktop_launcher.py             # Trình khởi chạy Desktop (PyInstaller .exe)
-├── Dockerfile & docker-compose.yml # Triển khai Container kèm Tesseract OCR (vie+eng)
-├── requirements.txt                # Thư viện lõi (FastAPI/Starlette, PyMuPDF, python-docx, sklearn, onnxruntime)
-├── requirements-ml-ocr.txt         # Thư viện tùy chọn nâng cao (PyTorch, Transformers, PyVi, RapidOCR)
-├── README.md                       # Tài liệu hướng dẫn cài đặt & vận hành
+├── app.py                              # Điểm khởi chạy ASGI mỏng (mount static & đăng ký routes từ backend/api)
+├── build_package.py                    # Đóng gói Standalone HTML & gói zip nộp GVHD (~180 dòng)
+├── desktop_launcher.py                 # Trình khởi chạy Desktop (PyInstaller .exe)
+├── Dockerfile & docker-compose.yml     # Triển khai Container kèm Tesseract OCR (vie+eng)
+├── requirements.txt                    # Thư viện lõi (FastAPI/Starlette, PyMuPDF, python-docx, sklearn, onnxruntime)
+├── requirements-ml-ocr.txt             # Thư viện tùy chọn nâng cao (PyTorch, Transformers, PyVi, RapidOCR)
+├── README.md                           # Tài liệu hướng dẫn cài đặt & vận hành
 ├── backend/
-│   ├── dti_schema.py               # Khung 06 Trụ cột – 18 Chỉ báo DTI (song ngữ VI/EN) & Ma trận AHP
-│   ├── weighting_reliability.py    # Động cơ AHP-Entropy, R_k, Hiệu chuẩn Calibration (ECE) & IAA đa chuyên gia
-│   ├── pdf_processor.py            # Trích xuất PDF/DOCX/HTML/TXT, Bảng PyMuPDF, Sửa chữ rời, OCR & Cổng INSUFFICIENT_DATA đa trang
-│   ├── nlp_phobert_ner.py          # Tầng lọc PhoBERT (Rule / ONNX INT8 / Transformers), Phân loại ngữ cảnh B2B/Vĩ mô & NER
-│   ├── rag_llm_engine.py           # Hybrid RAG (Top-3 Multi-Chunk), Modality & Anti-Hallucination Scoring
-│   ├── storage.py                  # Lưu trữ tệp gốc theo mã băm SHA-256 (`data/pdfs/{sha256[:2]}/...`)
-│   ├── report_exporter.py          # Tạo PDF Báo cáo Kiểm định Hệ thống trực tiếp từ CSDL SQLite
-│   └── database.py                 # Lưu trữ SQLite (`reports`, `indicator_scores`, `indicator_review_history`, `report_source_files`, `batch_jobs`)
-├── ml_pipeline/
-│   ├── dataset_builder.py          # Chia tập dữ liệu không rò rỉ theo công ty (Company-Disjoint Train/Val/Test)
-│   ├── train_sklearn_context.py    # Huấn luyện/đánh giá bộ phân loại ngữ cảnh CPU (TF-IDF + LogisticRegression)
-│   ├── train_phobert_dti.py        # Kịch bản fine-tune `vinai/phobert-base-v2` trên GPU/Colab
-│   └── export_onnx_quantized.py    # Lượng tử hóa PhoBERT sang ONNX INT8 chạy nhanh trên CPU Desktop
+│   ├── dti_schema.py                   # Khung 06 Trụ cột – 18 Chỉ báo DTI (song ngữ VI/EN) & Ma trận AHP
+│   ├── storage.py                      # Lưu trữ tệp gốc theo mã băm SHA-256 (`data/pdfs/{sha256[:2]}/...`)
+│   ├── report_exporter.py              # Tạo PDF Báo cáo Kiểm định Hệ thống trực tiếp từ CSDL SQLite
+│   ├── api/                            # Tầng REST API & tương thích ASGI
+│   │   ├── asgi_compat.py              # Starlette ASGI wrapper, FastAPI shim & TestClient sync bridge
+│   │   ├── routes_reports.py           # /api/health, /api/schema, /api/reports/*, /api/analyze-*, HITL review
+│   │   └── routes_analytics.py         # /api/validation-metrics, /api/analytics/*/timeline, /api/batch-*, /api/export/*
+│   ├── document/                       # Tầng 1: Tiền xử lý tài liệu
+│   │   ├── font_repair.py              # Sửa mã TCVN3, VNI-Windows, mojibake, Unicode NFC & chữ tách dấu
+│   │   ├── ocr_engine.py               # RapidOCR, Tesseract CLI & Windows WinRT OCR fallback
+│   │   ├── extractors.py               # Trích xuất PDF/Bảng/DOCX/HTML/TXT, cổng đa trang & chunking
+│   │   ├── pdf_generator.py            # Tạo PDF từ dữ liệu báo cáo & báo cáo mẫu
+│   │   └── sample_reports.py           # 06 Báo cáo Thường niên mẫu (VCB, BIDV, FPT, CTR, HPG, VNM)
+│   ├── nlp/                            # Tầng 2: NLP Tiếng Việt & Lọc nhiễu
+│   │   ├── tokenizer.py                # Tách từ ghép tiếng Việt (Compound dict + PyVi/Underthesea)
+│   │   ├── ner.py                      # Nhận diện 4 nhóm thực thể DTI (TECH_SYS, ORG_ROLE, PLAN_KW, METRIC/TARGET)
+│   │   ├── context_classifier.py       # Phân loại ngữ cảnh (INTERNAL_DX vs MACRO vs VENDOR_B2B vs ACCOUNTING)
+│   │   └── relevance_filter.py         # PhoBERTFilter (Transformers / ONNX INT8 / Rule-based) & BENCHMARK_CORPUS
+│   ├── scoring/                        # Tầng 3: Truy hồi & Chấm điểm RAG-LLM
+│   │   ├── retriever.py                # HybridRAGRetriever (Semantic Overlap + BM25 + Entity Boost)
+│   │   ├── modality.py                 # Phân tích phủ định, kế hoạch tương lai & trích dẫn nguyên văn
+│   │   ├── llm_connector.py            # Tạo Prompt theo trụ cột & gọi Ollama / Gemini / OpenAI API
+│   │   └── pipeline.py                 # Chấm điểm Top-3 Multi-Chunk & analyze_report_pipeline
+│   ├── metrics/                        # Tầng 4: Trọng số & Kiểm định Thống kê
+│   │   ├── weights.py                  # AHP Saaty (CR), Shannon Entropy, trọng số kết hợp & tính DTI_AR
+│   │   ├── reliability.py              # Độ khớp trích dẫn, độ tin cậy trường R_k & báo cáo R_report
+│   │   └── validation.py               # Bảng 3.5: Cronbach Alpha, QWK Kappa, Spearman, MAE, F1, ECE & IAA
+│   ├── db/                             # Tầng Lưu trữ SQLite theo từng kho dữ liệu (Repository)
+│   │   ├── connection.py               # Kết nối SQLite, schema, trigger & migration
+│   │   ├── source_files.py             # Quản lý tệp nguồn tải lên (`report_source_files`)
+│   │   ├── reports_repo.py             # CRUD báo cáo, tính lại Entropy & seed báo cáo mẫu
+│   │   ├── reviews_repo.py             # Thẩm định chuyên gia HITL & lịch sử kiểm toán
+│   │   └── analytics_repo.py           # Dashboard Bảng 3.5, Batch Jobs & Longitudinal Timeline
+│   └── (pdf_processor.py, nlp_phobert_ner.py, rag_llm_engine.py, weighting_reliability.py, database.py) # Facade tương thích ngược
 ├── frontend/
-│   ├── index.html                  # Giao diện Web Tiếng Việt 04 Phân hệ + Timeline + Batch Modal
-│   ├── styles.css                  # Thiết kế giao diện trực quan
-│   └── app.js                      # Logic tương tác, Timeline Đa năm, Batch Upload, Modal đối chiếu PDF & Xuất PDF/CSV/JSON
-├── docs/
-│   └── Dac_ta_du_lieu_DTI_AI.md    # Tài liệu Đặc tả Dữ liệu 18 Chỉ báo, Độ tin cậy & API
-└── tests/
-    └── test_ai_bao_cao_chuyen_doi.py # Bộ kiểm thử tự động toàn diện (Pytest)
+│   ├── index.html                      # Giao diện Web Tiếng Việt 04 Phân hệ + Timeline + Batch Modal
+│   ├── styles.css                      # Thiết kế giao diện trực quan
+│   ├── js/                             # Các module giao diện theo chức năng
+│   │   ├── state_api.js                # State, formatter, toast, standalone mode & fetchJson
+│   │   ├── dashboard.js                # Tổng quan KPI, biểu đồ 6 trụ cột, đối sánh ngành & Timeline đa năm
+│   │   ├── indicators_hitl.js          # Bảng 18 chỉ báo, lưu thẩm định chuyên gia & Modal đối chiếu trang PDF
+│   │   ├── validation_ner_rubric.js    # Tab 2 (Bảng 3.5, Calibration, IAA), Tab 3 (NER), Tab 4 (Rubric/AHP)
+│   │   ├── upload_batch.js             # Xử lý tải báo cáo đơn lẻ & tải hàng loạt Batch/ZIP
+│   │   └── main.js                     # Khởi tạo ứng dụng & gắn sự kiện DOM
+│   └── standalone/
+│       └── offline_engine.js           # Động cơ Standalone Offline & bộ đọc PDF thuần JS
+├── ml_pipeline/                        # Pipeline huấn luyện & lượng tử hóa PhoBERT ONNX / Sklearn
+├── docs/                               # Tài liệu Đặc tả Dữ liệu 18 Chỉ báo & Độ tin cậy
+├── tests/                              # Bộ kiểm thử tự động toàn diện (52 ca Pytest & Unittest)
+└── legacy_smart_store/                 # Lưu trữ tách biệt các tệp thử nghiệm Smart Store cũ khỏi thư mục gốc
 ```
 
 ---

@@ -1324,15 +1324,17 @@ def test_advisor_07_zero_not_displayed_as_90_or_100_percent():
         assert val["per_report_comparison"][0]["faithfulness_score"] == 0.0
         assert val["per_report_comparison"][0]["faithfulness_rate"] == 0.0
 
-    # Check frontend/app.js for banned numeric OR fallbacks
+    # Check frontend/app.js and modular frontend/js/*.js for banned numeric OR fallbacks
     root_dir = Path(__file__).resolve().parent.parent
-    app_js = (root_dir / "frontend" / "app.js").read_text(encoding="utf-8")
-    assert "|| 0.9" not in app_js
-    assert "|| 1.0" not in app_js
-    assert "|| 100" not in app_js
-    assert "|| 0.85" not in app_js
-    assert re.search(r"faithfulness\w*\s*\|\|\s*1", app_js) is None
-    assert re.search(r"f1\w*\s*\|\|\s*0\.9", app_js) is None
+    js_files = [root_dir / "frontend" / "app.js"] + sorted((root_dir / "frontend" / "js").glob("*.js"))
+    for js_file in js_files:
+        app_js = js_file.read_text(encoding="utf-8")
+        assert "|| 0.9" not in app_js, f"Banned fallback in {js_file.name}"
+        assert "|| 1.0" not in app_js, f"Banned fallback in {js_file.name}"
+        assert "|| 100" not in app_js, f"Banned fallback in {js_file.name}"
+        assert "|| 0.85" not in app_js, f"Banned fallback in {js_file.name}"
+        assert re.search(r"faithfulness\w*\s*\|\|\s*1", app_js) is None, f"Banned fallback in {js_file.name}"
+        assert re.search(r"f1\w*\s*\|\|\s*0\.9", app_js) is None, f"Banned fallback in {js_file.name}"
 
 
 def test_advisor_08_09_package_includes_tests_and_preserves_expert_history():
@@ -1575,12 +1577,15 @@ def test_13_download_original_uploaded_pdf_end_to_end():
                 # Re-seed clean FPT_2024 sample cleanly
                 database.seed_default_sample_reports(force=True)
 
-    # 6. Verify frontend app.js routes PDF button through /api/reports/{id}/pdf
+    # 6. Verify modular frontend JS routes PDF button through /api/reports/{id}/pdf
     from pathlib import Path
 
     project_root = Path(__file__).resolve().parent.parent
-    app_js = (project_root / "frontend" / "app.js").read_text(encoding="utf-8")
-    assert "/api/reports/${encodeURIComponent(rid)}/pdf" in app_js
+    frontend_js_all = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((project_root / "frontend" / "js").glob("*.js"))
+    )
+    assert "/api/reports/${encodeURIComponent(rid)}/pdf" in frontend_js_all
 
     # 7. Verify Standalone HTML offline PDF upload + original binary PDF download via Node.js
     standalone_path = project_root / "dist" / "AI_Bao_Cao_Chuyen_Doi_Standalone.html"
