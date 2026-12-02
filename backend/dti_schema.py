@@ -130,7 +130,10 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "kênh số", "bán hàng trực tuyến", "thương mại điện tử", "ứng dụng di động",
             "mobile app", "giao dịch trực tuyến", "kênh tương tác số", "digital banking",
-            "e-commerce", "cổng thông tin khách hàng", "ngân hàng số", "siêu ứng dụng"
+            "e-commerce", "cổng thông tin khách hàng", "ngân hàng số", "siêu ứng dụng",
+            "bán hàng đa kênh", "cổng dịch vụ khách hàng", "website bán hàng", "đặt lịch trực tuyến",
+            "qr code", "ví điện tử", "digital channel", "online banking", "mobile banking",
+            "e-payment", "ekyc", "giao dịch điện tử"
         ],
         "keywords_by_industry": {
             "NH": ["VCB Digibank", "BIDV SmartBanking", "Mobile Banking", "Internet Banking", "mở tài khoản eKYC", "ngân hàng số", "giao dịch qua kênh số"],
@@ -154,7 +157,9 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "cá nhân hóa", "trải nghiệm khách hàng", "hành vi khách hàng", "gợi ý sản phẩm",
             "chân dung khách hàng 360", "customer 360", "thiết kế riêng", "theo nhu cầu",
-            "phân khúc khách hàng", "recommendation", "tối ưu trải nghiệm"
+            "phân khúc khách hàng", "recommendation", "tối ưu trải nghiệm",
+            "customer experience", "nps", "csat", "chân dung khách hàng",
+            "digital loyalty", "tailored services", "segmentation"
         ],
         "keywords_by_industry": {
             "NH": ["tài chính cá nhân hóa", "gợi ý sản phẩm tín dụng", "chân dung khách hàng 360", "gói tài khoản số chuyên biệt", "DigiUp", "scoring khách hàng"],
@@ -178,7 +183,9 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "đa kênh", "omni-channel", "omnichannel", "chăm sóc khách hàng", "tổng đài thông minh",
             "chatbot", "voicebot", "trợ lý ảo", "contact center", "omnicx", "hỗ trợ khách hàng 24/7",
-            "phản hồi tự động"
+            "phản hồi tự động", "tổng đài cskh", "cskh đa kênh", "hỗ trợ trực tuyến",
+            "tiếp nhận phản ánh trực tuyến", "zalo oa", "live chat", "tự động phản hồi",
+            "self-service", "customer care", "virtual assistant"
         ],
         "keywords_by_industry": {
             "NH": ["tổng đài đa kênh", "Trợ lý ảo VCB", "Chatbot AI", "Contact Center hợp nhất", "giải đáp tự động 24/7"],
@@ -204,7 +211,9 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "chiến lược chuyển đổi số", "tầm nhìn số", "mục tiêu chuyển đổi số", "lộ trình chuyển đổi số",
             "định hướng chiến lược", "trụ cột tăng trưởng", "doanh nghiệp số", "chuyển đổi số toàn diện",
-            "nghị quyết chuyển đổi số"
+            "nghị quyết chuyển đổi số", "chiến lược số", "lộ trình số", "chương trình chuyển đổi số",
+            "định hướng chuyển đổi số", "digital transformation strategy", "digital roadmap",
+            "digitalization roadmap", "dx strategy"
         ],
         "keywords_by_industry": {
             "NH": ["ngân hàng số hàng đầu", "chiến lược Chuyển đổi số đến năm 2025", "tầm nhìn 2030", "mục tiêu ngân hàng số"],
@@ -228,7 +237,8 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "ngân sách chuyển đổi số", "đầu tư công nghệ", "chi phí đầu tư", "vốn đầu tư",
             "phân bổ nguồn lực", "dự án công nghệ trọng điểm", "giải ngân", "đầu tư hạ tầng số",
-            "ngân sách CNTT"
+            "ngân sách CNTT", "ngân sách cntt", "chi phí công nghệ", "vốn đầu tư công nghệ",
+            "đầu tư phần mềm", "đầu tư hạ tầng cntt", "it budget", "tech investment", "digital investment"
         ],
         "keywords_by_industry": {
             "NH": ["ngân sách đầu tư CNTT", "tỷ đồng đầu tư ngân hàng số", "dự án hiện đại hóa CNTT", "chi phí đầu tư công nghệ"],
@@ -252,7 +262,8 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "mô hình kinh doanh mới", "hệ sinh thái số", "kinh tế số", "doanh thu dịch vụ số",
             "nền tảng số", "open banking", "b2b2c", "dịch vụ giá trị gia tăng", "hợp tác fintech",
-            "chuyển đổi mô hình kinh doanh"
+            "chuyển đổi mô hình kinh doanh", "kinh doanh số", "doanh thu số", "hợp tác số",
+            "api banking", "digital ecosystem", "platform business", "fintech partnership"
         ],
         "keywords_by_industry": {
             "NH": ["Open Banking", "Open API", "hệ sinh thái ngân hàng - fintech", "ngân hàng mở", "phân phối bảo hiểm/đầu tư số"],
@@ -278,7 +289,9 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "điện toán đám mây", "cloud", "private cloud", "hybrid cloud", "multi-cloud",
             "trung tâm dữ liệu", "data center", "hạ tầng mạng", "uptime tier", "ảo hóa",
-            "microservices", "kubernetes", "aws", "azure"
+            "microservices", "kubernetes", "aws", "azure", "hạ tầng công nghệ", "hạ tầng cntt",
+            "máy chủ ảo hóa", "đám mây", "cloud computing", "cloud infrastructure",
+            "network infrastructure", "disaster recovery"
         ],
         "keywords_by_industry": {
             "NH": ["Private Cloud", "Hybrid Cloud", "Data Center chuẩn Tier III", "kiến trúc Microservices", "hạ tầng dự phòng DR"],
@@ -301,7 +314,9 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "expected_entities": ["TECH_SYS", "METRIC_NUM", "PLAN_KW"],
         "keywords_common": [
             "hệ thống quản trị lõi", "erp", "sap", "s/4hana", "oracle", "core banking",
-            "crm", "phần mềm quản trị", "hệ thống thông tin quản lý", "tích hợp hệ thống"
+            "crm", "phần mềm quản trị", "hệ thống thông tin quản lý", "tích hợp hệ thống",
+            "phần mềm kế toán", "phần mềm erp", "core system", "enterprise resource planning",
+            "phần mềm fast", "misa amis", "sap erp", "oracle fusion", "microsoft dynamics", "odoo"
         ],
         "keywords_by_industry": {
             "NH": ["Core Banking", "Temenos T24", "Silverlake", "LOS", "hệ thống Treasury", "CRM toàn hàng"],
@@ -325,7 +340,9 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "an toàn thông tin", "bảo mật mạng", "an ninh mạng", "iso/iec 27001", "iso 27001",
             "pci dss", "soc", "trung tâm điều hành an ninh mạng", "zero trust", "bảo vệ dữ liệu cá nhân",
-            "phòng chống tấn công mạng"
+            "phòng chống tấn công mạng", "bảo mật thông tin", "an ninh dữ liệu", "phòng thủ mạng",
+            "firewall", "tường lửa", "mã hóa dữ liệu", "cybersecurity", "information security",
+            "data protection", "soc 24/7"
         ],
         "keywords_by_industry": {
             "NH": ["ISO/IEC 27001:2022", "PCI DSS", "Trung tâm SOC 24/7", "xác thực sinh trắc học", "bảo mật giao dịch ngân hàng"],
@@ -351,7 +368,10 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "văn phòng điện tử", "e-office", "văn phòng không giấy tờ", "paperless",
             "chữ ký số", "phê duyệt trực tuyến", "số hóa quy trình", "quy trình nội bộ",
-            "luồng công việc số", "workflow"
+            "luồng công việc số", "workflow", "quản lý văn bản điện tử",
+            "hành chính không giấy tờ", "giao dịch nội bộ điện tử", "nộp hồ sơ trực tuyến",
+            "phê duyệt điện tử", "electronic office", "digital workflow", "e-signature",
+            "digital approval"
         ],
         "keywords_by_industry": {
             "NH": ["văn phòng điện tử E-Office", "số hóa quy trình tín dụng", "hồ sơ điện tử", "phê duyệt không giấy tờ"],
@@ -375,7 +395,9 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "tự động hóa", "rpa", "robot phần mềm", "iot", "internet vạn vật",
             "scada", "mes", "nhà máy thông minh", "smart factory", "ocr tự động",
-            "tự động hóa quy trình", "robot vận hành"
+            "tự động hóa quy trình", "robot vận hành", "tự động hóa vận hành",
+            "quy trình tự động", "dây chuyền tự động", "công nghiệp 4.0",
+            "robotic process automation", "automation", "smart manufacturing", "telemetry"
         ],
         "keywords_by_industry": {
             "NH": ["RPA tự động hóa tác vụ", "OCR bóc tách chứng từ", "tự động hóa phê duyệt khoản vay", "robot nghiệp vụ"],
@@ -399,7 +421,10 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "quản trị rủi ro số", "chuỗi cung ứng số", "scm", "wms", "tms",
             "cảnh báo sớm", "early warning", "truy xuất nguồn gốc", "quản lý kho thông minh",
-            "điều độ thời gian thực", "kiểm soát rủi ro tự động"
+            "điều độ thời gian thực", "kiểm soát rủi ro tự động",
+            "phần mềm quản trị rủi ro", "chấm điểm tín dụng tự động", "số hóa chuỗi cung ứng",
+            "quản lý kho vận số", "kiểm soát rủi ro thời gian thực", "early warning system",
+            "fraud detection", "supply chain management", "basel"
         ],
         "keywords_by_industry": {
             "NH": ["quản trị rủi ro Basel III", "hệ thống cảnh báo sớm EWS", "chấm điểm tín dụng tự động", "phòng chống gian lận Fraud Detection"],
@@ -425,7 +450,10 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "ban chỉ đạo chuyển đổi số", "ủy ban chuyển đổi số", "khối chuyển đổi số",
             "khối công nghệ", "giám đốc chuyển đổi số", "cdo", "cio", "cto",
-            "bộ máy chuyên trách", "trung tâm chuyển đổi số"
+            "bộ máy chuyên trách", "trung tâm chuyển đổi số",
+            "ban công nghệ", "phòng công nghệ thông tin", "phòng cntt", "bộ phận cntt",
+            "ban quản lý dự án chuyển đổi số", "đội ngũ công nghệ", "nhân sự cntt",
+            "chief digital officer", "chief information officer", "digital transformation committee"
         ],
         "keywords_by_industry": {
             "NH": ["Ủy ban Chuyển đổi số", "Khối Ngân hàng số", "Khối Công nghệ thông tin và CĐS", "Giám đốc Chuyển đổi số (CDO)"],
@@ -449,7 +477,9 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "đào tạo kỹ năng số", "e-learning", "văn hóa số", "đổi mới sáng tạo",
             "sáng kiến số", "agile", "scrum", "nâng cao năng lực số", "học tập trực tuyến",
-            "cuộc thi sáng kiến"
+            "cuộc thi sáng kiến", "đào tạo nội bộ trực tuyến", "đào tạo cntt",
+            "tập huấn chuyển đổi số", "phát triển năng lực số", "học trực tuyến",
+            "digital skills", "upskilling", "innovation culture", "hackathon", "lms"
         ],
         "keywords_by_industry": {
             "NH": ["hệ thống E-learning", "đào tạo nhân sự số", "văn hóa Agile", "chương trình sáng kiến cải tiến số"],
@@ -473,7 +503,11 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "môi trường làm việc số", "digital workplace", "cộng tác trực tuyến",
             "ứng dụng nội bộ", "quản trị nhân sự số", "hrms", "hr portal",
-            "làm việc từ xa", "truyền thông nội bộ số", "giao việc trực tuyến"
+            "làm việc từ xa", "truyền thông nội bộ số", "giao việc trực tuyến",
+            "mạng nội bộ", "hệ thống chấm công trực tuyến", "chữ ký nội bộ",
+            "làm việc trực tuyến", "cộng tác số", "họp trực tuyến",
+            "portal nhân viên", "cổng thông tin nhân viên", "quản trị nhân sự trực tuyến",
+            "employee self-service", "intranet", "hybrid working"
         ],
         "keywords_by_industry": {
             "NH": ["Digital Workplace", "cổng nhân sự HRMS", "ứng dụng nội bộ cho CBNV", "không gian cộng tác số"],
@@ -499,7 +533,8 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "kho dữ liệu tập trung", "data warehouse", "edw", "hồ dữ liệu", "data lake",
             "data lakehouse", "hợp nhất dữ liệu", "cơ sở dữ liệu tập trung", "hạ tầng dữ liệu",
-            "tích hợp dữ liệu"
+            "tích hợp dữ liệu", "cơ sở dữ liệu", "dữ liệu tập trung", "hệ thống dữ liệu",
+            "lưu trữ dữ liệu tập trung", "data platform", "data repository", "centralized database"
         ],
         "keywords_by_industry": {
             "NH": ["Enterprise Data Warehouse (EDW)", "Data Lake", "Data Lakehouse", "kho dữ liệu khách hàng và giao dịch tập trung"],
@@ -523,7 +558,9 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "quản trị dữ liệu", "data governance", "làm sạch dữ liệu", "chuẩn hóa dữ liệu",
             "dữ liệu chủ", "master data", "mdm", "chất lượng dữ liệu", "data quality",
-            "danh mục dữ liệu", "kiến trúc dữ liệu"
+            "danh mục dữ liệu", "kiến trúc dữ liệu", "bảo vệ dữ liệu", "chính sách dữ liệu",
+            "kiểm soát dữ liệu", "đồng bộ dữ liệu", "chuẩn hóa thông tin",
+            "data standardization", "data cleansing", "data stewardship"
         ],
         "keywords_by_industry": {
             "NH": ["khung Quản trị dữ liệu (Data Governance)", "làm sạch dữ liệu khách hàng đối chiếu CSDL quốc gia về dân cư", "Data Quality", "Master Data"],
@@ -547,7 +584,10 @@ INDICATORS_18: List[Dict[str, Any]] = [
         "keywords_common": [
             "phân tích dữ liệu lớn", "big data", "trí tuệ nhân tạo", "ai", "machine learning",
             "học máy", "business intelligence", "bi", "powerbi", "tableau", "báo cáo thông minh",
-            "dự báo nhu cầu", "ra quyết định dựa trên dữ liệu", "genai"
+            "dự báo nhu cầu", "ra quyết định dựa trên dữ liệu", "genai",
+            "khai thác dữ liệu", "phân tích dữ liệu", "báo cáo quản trị", "dashboard",
+            "trực quan hóa dữ liệu", "học sâu", "big data analytics", "predictive analytics",
+            "data analytics", "artificial intelligence"
         ],
         "keywords_by_industry": {
             "NH": ["mô hình AI/Machine Learning chấm điểm tín dụng", "phân tích Big Data", "hệ thống báo cáo quản trị BI", "GenAI hỗ trợ tác nghiệp"],

@@ -45,61 +45,80 @@ Phần mềm **"AI Báo Cáo Chuyển Đổi"** được thiết kế và phát 
 
 ```text
 ├── app.py                          # Máy chủ ASGI (Starlette / FastAPI) & RESTful API Endpoints
-├── build_package.py                # Đóng gói Standalone HTML & gói zip nộp GVHD (kèm tests/)
-├── requirements.txt                # Danh sách thư viện Python
+├── build_package.py                # Đóng gói Standalone HTML & gói zip nộp GVHD (kèm tests/ & ml_pipeline/)
+├── desktop_launcher.py             # Trình khởi chạy Desktop (PyInstaller .exe)
+├── Dockerfile & docker-compose.yml # Triển khai Container kèm Tesseract OCR (vie+eng)
+├── requirements.txt                # Thư viện lõi (FastAPI/Starlette, PyMuPDF, python-docx, sklearn, onnxruntime)
+├── requirements-ml-ocr.txt         # Thư viện tùy chọn nâng cao (PyTorch, Transformers, PyVi, RapidOCR)
 ├── README.md                       # Tài liệu hướng dẫn cài đặt & vận hành
 ├── backend/
-│   ├── __init__.py
-│   ├── dti_schema.py               # Khung 06 Trụ cột – 18 Chỉ báo DTI & Ma trận AHP
-│   ├── weighting_reliability.py    # Động cơ AHP-Entropy, Điểm DTI_AR & Công thức Độ tin cậy R_k
-│   ├── pdf_processor.py            # Trích xuất PDF theo trang, OCR Fallback & 06 Báo cáo mẫu
-│   ├── nlp_phobert_ner.py          # Tầng lọc Nhiễu & Nhận diện 04 nhóm Thực thể NER + Modality
-│   ├── rag_llm_engine.py           # Hybrid RAG Retriever & Pipeline Chấm điểm 18 Nhãn
-│   └── database.py                 # Lưu trữ SQLite (reports, indicator_scores, indicator_review_history)
+│   ├── dti_schema.py               # Khung 06 Trụ cột – 18 Chỉ báo DTI (song ngữ VI/EN) & Ma trận AHP
+│   ├── weighting_reliability.py    # Động cơ AHP-Entropy, R_k, Hiệu chuẩn Calibration (ECE) & IAA đa chuyên gia
+│   ├── pdf_processor.py            # Trích xuất PDF/DOCX/HTML/TXT, Bảng PyMuPDF, Sửa chữ rời, OCR & Cổng INSUFFICIENT_DATA đa trang
+│   ├── nlp_phobert_ner.py          # Tầng lọc PhoBERT (Rule / ONNX INT8 / Transformers), Phân loại ngữ cảnh B2B/Vĩ mô & NER
+│   ├── rag_llm_engine.py           # Hybrid RAG (Top-3 Multi-Chunk), Modality & Anti-Hallucination Scoring
+│   ├── storage.py                  # Lưu trữ tệp gốc theo mã băm SHA-256 (`data/pdfs/{sha256[:2]}/...`)
+│   ├── report_exporter.py          # Tạo PDF Báo cáo Kiểm định Hệ thống trực tiếp từ CSDL SQLite
+│   └── database.py                 # Lưu trữ SQLite (`reports`, `indicator_scores`, `indicator_review_history`, `report_source_files`, `batch_jobs`)
+├── ml_pipeline/
+│   ├── dataset_builder.py          # Chia tập dữ liệu không rò rỉ theo công ty (Company-Disjoint Train/Val/Test)
+│   ├── train_sklearn_context.py    # Huấn luyện/đánh giá bộ phân loại ngữ cảnh CPU (TF-IDF + LogisticRegression)
+│   ├── train_phobert_dti.py        # Kịch bản fine-tune `vinai/phobert-base-v2` trên GPU/Colab
+│   └── export_onnx_quantized.py    # Lượng tử hóa PhoBERT sang ONNX INT8 chạy nhanh trên CPU Desktop
 ├── frontend/
-│   ├── index.html                  # Giao diện Web Tiếng Việt 04 Phân hệ
+│   ├── index.html                  # Giao diện Web Tiếng Việt 04 Phân hệ + Timeline + Batch Modal
 │   ├── styles.css                  # Thiết kế giao diện trực quan
-│   └── app.js                      # Logic tương tác, Biểu đồ, Modal đối chiếu PDF & Xuất CSV/JSON
+│   └── app.js                      # Logic tương tác, Timeline Đa năm, Batch Upload, Modal đối chiếu PDF & Xuất PDF/CSV/JSON
 ├── docs/
-│   └── Dac_ta_du_lieu_DTI_AI.md    # Tài liệu Đặc tả Dữ liệu 18 Chỉ báo & Độ tin cậy
+│   └── Dac_ta_du_lieu_DTI_AI.md    # Tài liệu Đặc tả Dữ liệu 18 Chỉ báo, Độ tin cậy & API
 └── tests/
     └── test_ai_bao_cao_chuyen_doi.py # Bộ kiểm thử tự động toàn diện (Pytest)
 ```
 
 ---
 
-## 4. Chế độ Vận hành & Phân tách Trạng thái Kiểm chứng
+## 4. Chế độ Vận hành, Đa định dạng & API Mở rộng
 
 1. **Chế độ Máy chủ Python Backend (`python app.py`):**
-   - Thực thi đầy đủ pipeline Python (`local_builtin`, `local_ollama` qua Ollama, hoặc `online` qua OpenAI/Gemini API).
-   - Cung cấp endpoint `/api/health` báo cáo trung thực `framework` (`starlette-asgi` / `fastapi`) và trạng thái nạp mô hình NLP (`nlp_engine`).
+   - Hỗ trợ tải lên đa định dạng: **`.pdf`**, **`.docx`**, **`.html` / `.htm`**, **`.txt`**, **`.md`** và nén **`.zip`** (Batch).
+   - Tự động nhận diện chữ rời PDF (*"tri ể n khai"* → *"triển khai"*), trích xuất bảng có cấu trúc qua `page.find_tables()`, chặn tài liệu scan đa trang hoặc chỉ có chữ ký số bằng trạng thái `INSUFFICIENT_DATA`.
+   - Biến môi trường hỗ trợ LLM an toàn: `GEMINI_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_BASE_URL`, `PHOBERT_ONNX_PATH`, `ENABLE_WINRT_OCR=1`.
+   - API mới:
+     - `GET /api/analytics/company/{ticker}/timeline` — Xu hướng DTI đa năm (2022–2025) & cảnh báo biến động bất thường YoY.
+     - `POST /api/batch-analyze` & `GET /api/batch-jobs/{job_id}` — Phân tích hàng loạt nhiều tệp hoặc tệp `.zip`.
+     - `GET /api/export/validation-report/pdf` — Xuất PDF Báo cáo Kiểm định Hệ thống (Bảng 3.5, Calibration ECE, Multi-Reviewer IAA).
 2. **Chế độ Standalone Offline (`AI_Bao_Cao_Chuyen_Doi_Standalone.html`):**
    - Chạy trực tiếp trên trình duyệt không cần cài đặt Python, sử dụng bộ phân tích cục bộ JavaScript đối khớp từ khóa 18 chỉ báo và phân loại phương thức câu (`classifyEvidenceModalityJS`).
-   - Tự động hiển thị nhãn chế độ Standalone Offline và khóa tùy chọn `Ollama`/`Online API` khi không kết nối máy chủ Python.
+   - Tự động hiển thị nhãn chế độ Standalone Offline và khóa tùy chọn `Ollama`/`Online API`/Batch server-only khi không kết nối máy chủ Python.
 3. **Phân tách Trạng thái Kiểm chứng Tự động (`status_flag`) và Chuyên gia Duyệt (`expert_review_status`):**
    - `status_flag` (Tự động): `VERIFIED`, `VERIFIED_ZERO`, `NEEDS_REVIEW`, `NO_EVIDENCE`, `INSUFFICIENT_DATA`.
    - `expert_review_status` (Chuyên gia HITL): `PENDING` (mặc định khi mới phân tích), `ACCEPTED`, `MODIFIED`, `REJECTED`, `INDEPENDENT_GOLD`.
 
 ---
 
-## 5. Hướng dẫn Cài đặt, Đóng gói & Kiểm thử
+## 5. Hướng dẫn Cài đặt, Huấn luyện ML & Triển khai Docker
 
-### Bước 1: Cài đặt thư viện
+### Bước 1: Cài đặt thư viện & Khởi chạy Backend
 ```bash
 pip install -r requirements.txt
-```
-
-### Bước 2: Khởi chạy máy chủ Web Backend
-```bash
 python app.py
-# Hoặc chạy với uvicorn:
-uvicorn app:app --host 127.0.0.1 --port 8000
+# Hoặc bằng Docker Compose (kèm Tesseract OCR vie+eng):
+docker compose up --build
 ```
 Sau khi khởi chạy, mở trình duyệt tại địa chỉ: **`http://127.0.0.1:8000`**
 
-### Bước 3: Đóng gói bản Standalone HTML & Gói nộp GVHD
+### Bước 2: Đóng gói bản Standalone HTML & Gói nộp GVHD
 ```bash
 python build_package.py
+```
+
+### Bước 3: Quy trình Huấn luyện & Đóng gói ONNX INT8 (Tùy chọn trên máy GPU/Colab)
+```bash
+python -m ml_pipeline.dataset_builder --db db/ai_bao_cao_chuyen_doi.sqlite --out data/ml_datasets
+python -m ml_pipeline.train_sklearn_context --out models/sklearn_context_clf.pkl
+# Trên máy GPU đã cài requirements-ml-ocr.txt:
+python -m ml_pipeline.train_phobert_dti --train data/ml_datasets/train.jsonl --val data/ml_datasets/val.jsonl --out models/phobert_dti_ckpt
+python -m ml_pipeline.export_onnx_quantized --ckpt models/phobert_dti_ckpt --out models/phobert_dti_int8
 ```
 
 ### Bước 4: Chạy bộ kiểm thử tự động (Unit & Integration Tests)

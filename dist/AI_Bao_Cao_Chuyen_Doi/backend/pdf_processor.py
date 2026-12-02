@@ -7,10 +7,12 @@ built-in Vietnamese Annual Reports (2023-2024) across NH, CN, SX industries.
 
 from __future__ import annotations
 
+from html.parser import HTMLParser
 import io
 import os
 import re
 import unicodedata
+import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -386,8 +388,61 @@ def _repair_vietnamese_text(text: str, font_name: str = "") -> str:
     return normalize_vietnamese_unicode(s)
 
 
+_NON_STANDALONE_VN_DIACRITIC = (
+    "ăằắẳẵặâầấẩẫậđềểễổỗồớờởỡứừửữựằắầấẩẫậếểệ"
+)
+_BARE_VN_ONSET_RE = re.compile(
+    r"(?<![A-Za-zÀ-ỹ])([bcdfghklmnpqrstvwxzđBCDFGHKLMNPQRSTVWXZĐ]{1,3}|"
+    r"(?:ch|gh|gi|kh|ng|ngh|nh|ph|qu|th|tr|tri|chuy|nguy|quy|thuy|khuy|huy))"
+    r"\s+([àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ])"
+    r"(?:\s+([bcdfghklmnpqrstvwxzđ]{1,3}|ng|nh|ch|i|o|u|y))?(?![A-Za-zÀ-ỹ])",
+    flags=re.IGNORECASE,
+)
+_MID_SYLLABLE_SPLIT_RE = re.compile(
+    rf"(?<=[A-Za-zÀ-ỹ]{{2}})\s+([{_NON_STANDALONE_VN_DIACRITIC}])(?:\s+([a-zđ]{{1,3}}))?(?![A-Za-zÀ-ỹ])",
+    flags=re.IGNORECASE,
+)
+
+
+def _repair_spaced_vietnamese_letters(text: str) -> str:
+    """
+    Heals broken intra-syllable spaces produced by tight PDF kerning around
+    Vietnamese diacritic glyphs (e.g. 'tri ể n khai' -> 'triển khai',
+    'chuy ể n đ ổ i s ố' -> 'chuyển đổi số', 'n ă ng l ự c' -> 'năng lực')
+    while preserving legitimate 1-letter words ('ở', 'ý', 'à', 'ô') and uppercase acronyms.
+    """
+    if not text or " " not in text:
+        return text
+
+    def _join_onset(m: re.Match) -> str:
+        onset = m.group(1)
+        vowel = m.group(2)
+        coda = m.group(3) or ""
+        # Preserve all-caps acronyms like 'C O' or ASCII initials without diacritics
+        if onset.isupper() and len(onset) <= 3 and vowel.isascii():
+            return m.group(0)
+        # Preserve valid single-vowel standalone words when preceded by bare 'd'/'v' only if it's a real split
+        if onset.lower() == "t" and vowel.lower() in {"à", "ạ"}:
+            return m.group(0)
+        return f"{onset}{vowel}{coda}"
+
+    prev = None
+    cur = text
+    # Two bounded passes resolve chained syllable splits like 'đ ổ i' -> 'đổi' and 'chuy ể n' -> 'chuyển'
+    for _ in range(3):
+        if cur == prev:
+            break
+        prev = cur
+        cur = _BARE_VN_ONSET_RE.sub(_join_onset, cur)
+        cur = _MID_SYLLABLE_SPLIT_RE.sub(
+            lambda m: f"{m.group(1)}{m.group(2) or ''}",
+            cur,
+        )
+    return cur
+
+
 def _clean_page_text(raw_text: str) -> str:
-    """Normalizes Vietnamese Unicode, whitespace, and control characters while preserving paragraph breaks."""
+    """Normalizes Vietnamese Unicode, whitespace, spaced kerning letters, and line breaks."""
     if not raw_text:
         return ""
     text = _repair_vietnamese_text(raw_text)
@@ -402,26 +457,36 @@ def _clean_page_text(raw_text: str) -> str:
                 cleaned_lines.append("")
         else:
             blank_Streak = 0
-            cleaned_lines.append(line)
+            cleaned_lines.append(_repair_spaced_vietnamese_letters(line))
     return "\n".join(cleaned_lines).strip()
 
 
 def _detect_section_title(text: str, page_no: int) -> str:
-    """Infers the section heading from the first non-empty line of a page."""
+    """Infers a bilingual (VI/EN) section heading from the top of a page."""
     if not text:
         return f"Trang {page_no}"
-    for line in text.split("\n"):
+    heading_hint_re = re.compile(
+        r"^(?:CHƯƠNG|PHẦN|MỤC|BÁO CÁO|CHUYỂN ĐỔI SỐ|CÔNG NGHỆ|QUẢN TRỊ|AN NINH|"
+        r"CHAPTER|PART|SECTION|DIGITAL TRANSFORMATION|TECHNOLOGY|GOVERNANCE|"
+        r"SUSTAINABILITY|ESG|DATA|CLOUD|AI|[IVX]+\.|[0-9]+(?:\.[0-9]+)?\.?)\b",
+        flags=re.IGNORECASE,
+    )
+    fallback_first = ""
+    for idx, line in enumerate(text.split("\n")):
         stripped = line.strip()
         if not stripped:
             continue
+        if not fallback_first:
+            fallback_first = stripped
+        if idx < 5 and len(stripped) <= 110 and heading_hint_re.match(stripped) and not stripped.endswith("."):
+            return stripped
         if len(stripped) <= 110 and not stripped.endswith("."):
             return stripped
-        # Take first clause if short enough
         first_sentence = stripped.split(".")[0].strip()
         if 5 <= len(first_sentence) <= 95:
             return first_sentence
         return f"Trang {page_no} - Nội dung báo cáo thường niên"
-    return f"Trang {page_no}"
+    return fallback_first[:95] if fallback_first else f"Trang {page_no}"
 
 
 def _extract_text_from_synthetic_pdf_bytes(pdf_bytes: bytes) -> List[str]:
@@ -517,6 +582,7 @@ def _try_ocr_pdf_page(page: Any, page_no: int = 1) -> Dict[str, Any]:
 
         tess_bin = shutil.which("tesseract")
         if tess_bin:
+            ocr_timeout = float(os.environ.get("OCR_PAGE_TIMEOUT_SEC", "12.0") or 12.0)
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
                 tf.write(png_bytes)
                 tmp_png = tf.name
@@ -527,7 +593,7 @@ def _try_ocr_pdf_page(page: Any, page_no: int = 1) -> Dict[str, Any]:
                     text=True,
                     encoding="utf-8",
                     errors="ignore",
-                    timeout=3.0,
+                    timeout=ocr_timeout,
                 )
                 if proc.returncode != 0 or not (proc.stdout or "").strip():
                     proc = subprocess.run(
@@ -536,7 +602,7 @@ def _try_ocr_pdf_page(page: Any, page_no: int = 1) -> Dict[str, Any]:
                         text=True,
                         encoding="utf-8",
                         errors="ignore",
-                        timeout=3.0,
+                        timeout=ocr_timeout,
                     )
                 cleaned = _clean_page_text(proc.stdout or "")
                 if sum(1 for c in cleaned if not c.isspace()) >= 10:
@@ -558,30 +624,51 @@ def _try_ocr_pdf_page(page: Any, page_no: int = 1) -> Dict[str, Any]:
     except Exception:
         pass
 
-    # 3. Try Windows native WinRT Windows.Media.Ocr.OcrEngine (strict 3s timeout, only if explicitly enabled)
+    # 3. Try Windows native WinRT Windows.Media.Ocr.OcrEngine (only if explicitly enabled via ENABLE_WINRT_OCR=1)
     if os.environ.get("ENABLE_WINRT_OCR", "").strip() == "1":
         try:
             import subprocess
             import tempfile
 
+            ocr_timeout = float(os.environ.get("OCR_PAGE_TIMEOUT_SEC", "12.0") or 12.0)
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
                 tf.write(png_bytes)
                 tmp_png = tf.name
             try:
                 ps_script = (
+                    "$ErrorActionPreference = 'Stop'; "
                     "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+                    "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | "
+                    "Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and "
+                    "$_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; "
+                    "function Await($WinRtTask, $ResultType) { "
+                    "$asTask = $asTaskGeneric.MakeGenericMethod($ResultType); "
+                    "$netTask = $asTask.Invoke($null, @($WinRtTask)); "
+                    "$netTask.Wait(-1) | Out-Null; $netTask.Result }; "
                     "$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]; "
+                    "$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType=WindowsRuntime]; "
+                    "$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics, ContentType=WindowsRuntime]; "
                     "$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]; "
+                    "$null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType=WindowsRuntime]; "
                     "$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); "
-                    "if ($null -ne $engine) { Write-Output '' }"
+                    "if ($null -eq $engine) { exit 0 }; "
+                    "$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:WINRT_OCR_IMAGE_PATH)) ([Windows.Storage.StorageFile]); "
+                    "$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); "
+                    "$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); "
+                    "$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); "
+                    "$ocr = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult]); "
+                    "if ($null -ne $ocr -and $ocr.Text) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $ocr.Text }"
                 )
+                child_env = dict(os.environ)
+                child_env["WINRT_OCR_IMAGE_PATH"] = tmp_png
                 proc = subprocess.run(
                     ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="ignore",
-                    timeout=3.0,
+                    env=child_env,
+                    timeout=ocr_timeout,
                 )
                 cleaned = _clean_page_text(proc.stdout or "")
                 if sum(1 for c in cleaned if not c.isspace()) >= 10:
@@ -738,10 +825,17 @@ def _extract_pymupdf_page_text(page: Any) -> Tuple[str, int, int]:
                 if parts and bbox and prev_x1 is not None:
                     prev_text = parts[-1]
                     x0 = float(bbox[0])
+                    rep_strip = repaired.strip()
+                    is_split_diacritic = (
+                        len(rep_strip) == 1
+                        and (rep_strip in _VIETNAMESE_DIACRITIC_SPECIFIC or rep_strip.lower() in {"a", "e", "i", "o", "u", "y", "n", "m", "c", "g", "h", "t", "p"})
+                        and (x0 - prev_x1) <= max(2.8, cur_size * 0.36)
+                    )
                     if (
-                        not prev_text.endswith((" ", "\t", "-", "–", "/", "("))
+                        not is_split_diacritic
+                        and not prev_text.endswith((" ", "\t", "-", "–", "/", "("))
                         and not repaired.startswith((" ", "\t", ",", ".", ";", ":", "!", "?", ")", "]", "%"))
-                        and (x0 - prev_x1) > max(1.8, cur_size * 0.22)
+                        and (x0 - prev_x1) > max(2.2, cur_size * 0.28)
                     ):
                         parts.append(" ")
                 parts.append(repaired)
@@ -765,24 +859,114 @@ def _extract_pymupdf_page_text(page: Any) -> Tuple[str, int, int]:
         if corrupted_filtered > 0:
             return "", legacy_repaired, corrupted_filtered
         return _repair_vietnamese_text(fallback), legacy_repaired, corrupted_filtered
+
+    # Append compact pipe-formatted tables when PyMuPDF detects real multi-column tables
+    table_blocks: List[str] = []
+    if hasattr(page, "find_tables"):
+        try:
+            tf = page.find_tables()
+            tables = getattr(tf, "tables", None) or []
+            existing_joined = " ".join(lines_out)
+            for tbl in tables[:4]:
+                rows = tbl.extract() if hasattr(tbl, "extract") else []
+                if not rows or len(rows) < 2:
+                    continue
+                cleaned_rows: List[str] = []
+                for r in rows[:25]:
+                    cells = [
+                        _clean_page_text(str(c or "")).replace("\n", " ")
+                        for c in (r or [])
+                    ]
+                    non_empty = [c for c in cells if c]
+                    if len(non_empty) >= 2:
+                        cleaned_rows.append(" | ".join(cells))
+                if len(cleaned_rows) >= 2:
+                    sample_cell = max((c for c in cleaned_rows[1].split(" | ") if len(c.strip()) >= 8), key=len, default="")
+                    if sample_cell and " | ".join(cleaned_rows[0].split(" | ")[:2]) not in existing_joined:
+                        table_blocks.append("[Bảng dữ liệu]:\n" + "\n".join(cleaned_rows))
+        except Exception:
+            pass
+
+    if table_blocks:
+        lines_out.extend(["", *table_blocks])
     return "\n".join(lines_out), legacy_repaired, corrupted_filtered
 
 
+_SIGNATURE_BOILERPLATE_RE = re.compile(
+    r"(?:digitally\s+signed\s+by|signature\s+(?:is\s+)?valid|foxit|adobe\s+acrobat|"
+    r"vnpt[\-\s]?ca|viettel[\-\s]?ca|bkav[\-\s]?ca|misa\s+esign|fpt[\-\s]?ca|"
+    r"signed\s+date|signed\s+by|k[ýy]\s*(?:s[ốo]|b[ởo]i|ng[àa]y)|ch[ữư]\s*k[ýy]\s*s[ốo]|"
+    r"x[áa]c\s*th[ựu]c\s*ch[ữư]\s*k[ýy]|reason:|location:|timestamp|"
+    r"c[ôo]ng\s*ty\s*c[ổo]\s*ph[ầa]n|ng[âa]n\s*h[àa]ng\s*tmcp)",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_signature_boilerplate_only(text: str) -> bool:
+    """Returns True when text only contains CA/PDF digital signature stamps & metadata."""
+    cleaned = _clean_page_text(text)
+    if not cleaned:
+        return True
+    if not re.search(
+        r"(?:digitally\s+signed|signature\s+(?:is\s+)?valid|foxit|vnpt[\-\s]?ca|viettel[\-\s]?ca|"
+        r"bkav|misa|fpt[\-\s]?ca|signed\s+by|k[ýy]\s*(?:s[ốo]|b[ởo]i|ng[àa]y)|ch[ữư]\s*k[ýy])",
+        cleaned,
+        flags=re.IGNORECASE,
+    ):
+        return False
+    stripped = _SIGNATURE_BOILERPLATE_RE.sub(" ", cleaned)
+    # Strip dates, numbers, punctuation, and single tokens left from signature boxes
+    remaining_words = re.findall(r"[^\W\d_]{3,}", stripped, flags=re.UNICODE)
+    return len(remaining_words) < 18
+
+
 def _finalize_pages_readability_metadata(pages_result: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Computes and attaches document-level readability & OCR summary fields onto each page dict."""
-    readable_pages_count = sum(1 for p in pages_result if bool(p.get("readable", False)))
+    """Computes and attaches document-level readability, coverage, & OCR summary fields onto each page dict."""
+    total_pages = len(pages_result)
+    readable_pages = [p for p in pages_result if bool(p.get("readable", False))]
+
+    # Trap multi-page scanned PDFs whose only "readable" page is a CA digital signature stamp (e.g., VIB 1/112, DAT 1/2)
+    combined_clean = "\n".join(str(p.get("clean_text") or p.get("text") or "") for p in readable_pages)
+    total_clean_chars = sum(1 for c in combined_clean if not c.isspace())
+    if (
+        total_pages >= 2
+        and readable_pages
+        and len(readable_pages) <= max(2, total_pages // 4)
+        and total_clean_chars < 1500
+        and _is_signature_boilerplate_only(combined_clean)
+    ):
+        for p in readable_pages:
+            p["readable"] = False
+            p["is_readable"] = False
+            p["status"] = "INSUFFICIENT_DATA_OCR_REQUIRED"
+            p["extraction_source"] = "SIGNATURE_STAMP_ONLY"
+        readable_pages = []
+        total_clean_chars = 0
+
+    readable_pages_count = len(readable_pages)
     unreadable_page_numbers = [
         int(p.get("page_no", idx))
         for idx, p in enumerate(pages_result, start=1)
         if not bool(p.get("readable", False))
     ]
     unreadable_pages_count = len(unreadable_page_numbers)
+    readable_ratio = (readable_pages_count / total_pages) if total_pages > 0 else 0.0
     doc_is_readable = readable_pages_count > 0
+    readability_reason = "OK" if doc_is_readable else "NO_READABLE_TEXT_LAYER_OCR_REQUIRED"
+
+    # Trap large annual reports (>= 10 pages) whose text layer is mostly scanned/corrupted (e.g., LPB 34/119 pages)
+    if doc_is_readable and total_pages >= 10:
+        if readable_ratio < 0.15 or (total_clean_chars < 5000 and readable_ratio < 0.40):
+            doc_is_readable = False
+            readability_reason = "LOW_READABLE_PAGE_COVERAGE_OCR_REQUIRED"
 
     for p in pages_result:
         p["page_number"] = int(p.get("page_no", 1))
         p["is_readable"] = bool(p.get("readable", False))
         p["document_is_readable"] = doc_is_readable
+        p["document_readability_reason"] = readability_reason
+        p["readable_coverage_ratio"] = round(readable_ratio, 4)
+        p["readable_total_chars"] = int(total_clean_chars)
         p["readable_pages_count"] = readable_pages_count
         p["unreadable_pages_count"] = unreadable_pages_count
         p["unreadable_page_numbers"] = list(unreadable_page_numbers)
@@ -1056,7 +1240,29 @@ def extract_pages_from_pdf(pdf_bytes: bytes, filename: str = "report.pdf") -> Li
             )
         return _finalize_pages_readability_metadata(pages_result)
 
-    # 5. Plain text input (ONLY when input is NOT a binary PDF file)
+    # 4b. Microsoft Word (.docx) extraction (paragraphs + structured tables)
+    if _is_docx_payload(pdf_bytes, filename):
+        docx_blocks = _extract_docx_blocks(pdf_bytes)
+        for idx, txt in enumerate(_split_structured_blocks_into_pages(docx_blocks), start=1):
+            page_rec = _evaluate_text_layer_page(idx, txt, 0, 0, filename=filename, pymupdf_page=None)
+            if page_rec.get("readable"):
+                page_rec["extraction_source"] = "DOCX_PARSER"
+            pages_result.append(page_rec)
+        if pages_result:
+            return _finalize_pages_readability_metadata(pages_result)
+
+    # 4c. Web/Investor-Relations HTML (.html / .htm) extraction via stdlib HTMLParser
+    if _is_html_payload(pdf_bytes, filename):
+        html_blocks = _extract_html_blocks(pdf_bytes)
+        for idx, txt in enumerate(_split_structured_blocks_into_pages(html_blocks), start=1):
+            page_rec = _evaluate_text_layer_page(idx, txt, 0, 0, filename=filename, pymupdf_page=None)
+            if page_rec.get("readable"):
+                page_rec["extraction_source"] = "HTML_PARSER"
+            pages_result.append(page_rec)
+        if pages_result:
+            return _finalize_pages_readability_metadata(pages_result)
+
+    # 5. Plain text input (ONLY when input is NOT a binary PDF/DOCX/HTML file)
     text_str = _decode_plain_text_bytes(pdf_bytes)
     text_str = _repair_vietnamese_text(text_str)
     for idx, txt in enumerate(_split_plain_text_into_pages(text_str), start=1):
@@ -1084,6 +1290,209 @@ def extract_pages_from_pdf(pdf_bytes: bytes, filename: str = "report.pdf") -> Li
             }
         )
     return _finalize_pages_readability_metadata(pages_result)
+
+
+def _is_docx_payload(raw_bytes: bytes, filename: str = "") -> bool:
+    fname = (filename or "").lower()
+    if raw_bytes[:4] != b"PK\x03\x04":
+        return False
+    if fname.endswith(".docx"):
+        return True
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            return "word/document.xml" in zf.namelist()
+    except Exception:
+        return False
+
+
+def _extract_docx_blocks(docx_bytes: bytes) -> List[Tuple[bool, str]]:
+    """Extracts ordered (is_heading, text) blocks from .docx paragraphs & tables."""
+    blocks: List[Tuple[bool, str]] = []
+    try:
+        from docx import Document as _DocxDocument  # type: ignore
+        from docx.oxml.table import CT_Tbl  # type: ignore
+        from docx.oxml.text.paragraph import CT_P  # type: ignore
+        from docx.table import Table as _DocxTable  # type: ignore
+        from docx.text.paragraph import Paragraph as _DocxPara  # type: ignore
+
+        doc = _DocxDocument(io.BytesIO(docx_bytes))
+        for child in doc.element.body.iterchildren():
+            if isinstance(child, CT_P):
+                para = _DocxPara(child, doc)
+                txt = _clean_page_text(para.text or "")
+                if not txt:
+                    continue
+                style_name = str(getattr(para.style, "name", "") or "").lower()
+                is_heading = "heading" in style_name or "title" in style_name
+                blocks.append((is_heading, txt))
+            elif isinstance(child, CT_Tbl):
+                tbl = _DocxTable(child, doc)
+                row_lines: List[str] = []
+                for row in tbl.rows[:40]:
+                    cells = [_clean_page_text(c.text or "").replace("\n", " ") for c in row.cells]
+                    if any(cells):
+                        row_lines.append(" | ".join(cells))
+                if row_lines:
+                    blocks.append((False, "[Bảng DOCX]:\n" + "\n".join(row_lines)))
+        return blocks
+    except Exception:
+        # Lightweight XML fallback if python-docx is unavailable
+        try:
+            import xml.etree.ElementTree as ET
+
+            with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            for p_elem in root.iter():
+                if p_elem.tag.endswith("}p"):
+                    texts = [el.text for el in p_elem.iter() if el.tag.endswith("}t") and el.text]
+                    joined = _clean_page_text("".join(texts))
+                    if joined:
+                        blocks.append((False, joined))
+        except Exception:
+            pass
+    return blocks
+
+
+class _CleanHtmlTextParser(HTMLParser):
+    """Minimal stdlib HTML extractor preserving headings, paragraphs, list items, and table rows."""
+
+    _SKIP_TAGS = {"script", "style", "noscript", "svg", "template"}
+    _HEADING_TAGS = {"h1", "h2", "h3", "h4"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_heading = False
+        self._in_block = False
+        self._in_table = False
+        self._in_row = False
+        self._in_cell = False
+        self._buf: List[str] = []
+        self._cell_buf: List[str] = []
+        self._row_cells: List[str] = []
+        self._table_rows: List[str] = []
+        self.blocks: List[Tuple[bool, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in self._HEADING_TAGS:
+            self._flush_buf()
+            self._in_heading = True
+            self._in_block = True
+        elif t in {"p", "li", "blockquote", "pre", "article", "section"}:
+            if not self._in_table:
+                self._flush_buf()
+                self._in_block = True
+        elif t == "br":
+            if self._in_cell:
+                self._cell_buf.append(" ")
+            else:
+                self._buf.append("\n")
+        elif t == "table":
+            self._flush_buf()
+            self._in_table = True
+            self._table_rows = []
+        elif t == "tr" and self._in_table:
+            self._in_row = True
+            self._row_cells = []
+        elif t in {"th", "td"} and self._in_row:
+            self._in_cell = True
+            self._cell_buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in self._HEADING_TAGS:
+            self._flush_buf()
+            self._in_heading = False
+            self._in_block = False
+        elif t in {"p", "li", "blockquote", "pre", "article", "section"} and not self._in_table:
+            self._flush_buf()
+            self._in_block = False
+        elif t in {"th", "td"} and self._in_cell:
+            cell_txt = _clean_page_text("".join(self._cell_buf)).replace("\n", " ")
+            self._row_cells.append(cell_txt)
+            self._in_cell = False
+            self._cell_buf = []
+        elif t == "tr" and self._in_row:
+            if any(c.strip() for c in self._row_cells):
+                self._table_rows.append(" | ".join(self._row_cells))
+            self._in_row = False
+            self._row_cells = []
+        elif t == "table" and self._in_table:
+            if self._table_rows:
+                self.blocks.append((False, "[Bảng HTML]:\n" + "\n".join(self._table_rows[:40])))
+            self._in_table = False
+            self._table_rows = []
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or not data:
+            return
+        if self._in_cell:
+            self._cell_buf.append(data)
+        else:
+            self._buf.append(data)
+
+    def _flush_buf(self) -> None:
+        txt = _clean_page_text("".join(self._buf))
+        self._buf = []
+        if txt:
+            self.blocks.append((self._in_heading, txt))
+
+
+def _is_html_payload(raw_bytes: bytes, filename: str = "") -> bool:
+    fname = (filename or "").lower()
+    if fname.endswith((".html", ".htm")):
+        return True
+    head = raw_bytes[:512].decode("utf-8", errors="ignore").lstrip().lower()
+    return head.startswith("<!doctype html") or head.startswith("<html")
+
+
+def _extract_html_blocks(html_bytes: bytes) -> List[Tuple[bool, str]]:
+    text = _decode_plain_text_bytes(html_bytes)
+    parser = _CleanHtmlTextParser()
+    parser.feed(text)
+    parser.close()
+    parser._flush_buf()
+    return parser.blocks
+
+
+def _split_structured_blocks_into_pages(
+    blocks: List[Tuple[bool, str]], target_words: int = 320
+) -> List[str]:
+    """Groups ordered (is_heading, block_text) pairs into clean logical pages."""
+    if not blocks:
+        return []
+    pages: List[str] = []
+    cur_parts: List[str] = []
+    cur_words = 0
+    for is_heading, txt in blocks:
+        wc = len(txt.split())
+        if (is_heading and cur_words >= 80) or (cur_words > 0 and cur_words + wc > target_words):
+            pages.append("\n\n".join(cur_parts))
+            cur_parts = [txt]
+            cur_words = wc
+        else:
+            cur_parts.append(txt)
+            cur_words += wc
+    if cur_parts:
+        pages.append("\n\n".join(cur_parts))
+    return pages
+
+
+def extract_pages_from_document(file_bytes: bytes, filename: str = "report.pdf") -> List[Dict[str, Any]]:
+    """Unified multi-format document extractor supporting PDF, DOCX, HTML, and plain text."""
+    return extract_pages_from_pdf(file_bytes, filename=filename)
 
 
 def chunk_report_pages(
@@ -2038,30 +2447,34 @@ def get_sample_report_by_id(report_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def generate_sample_pdf_bytes(report_id: str) -> bytes:
+def generate_pdf_bytes_from_report_data(report_data: Dict[str, Any]) -> bytes:
     """
-    Generates downloadable PDF bytes for any sample report (using PyMuPDF/fitz if
-    available, or a valid minimal PDF wrapper containing embedded UTF-8 page markers
-    so extract_pages_from_pdf round-trips 100% of the Vietnamese text accurately).
+    Generates downloadable PDF bytes for a report dictionary (sample or pasted text)
+    using PyMuPDF with Windows Unicode TTF fonts plus embedded UTF-8 page markers
+    so extract_pages_from_pdf round-trips Vietnamese text accurately.
     """
-    rep = get_sample_report_by_id(report_id)
-    if rep is None:
-        rep = SAMPLE_REPORTS[0]
-
-    pages = rep["pages"]
-    header_line = (
-        f"BÁO CÁO THƯỜNG NIÊN {rep['fiscal_year']} - {rep['company_name']} ({rep['ticker']})"
+    ticker = str(report_data.get("ticker") or (report_data.get("report_metadata") or {}).get("ticker") or "DN")
+    company_name = str(
+        report_data.get("company_name")
+        or (report_data.get("report_metadata") or {}).get("company_name")
+        or ticker
     )
+    fiscal_year = int(
+        report_data.get("fiscal_year")
+        or (report_data.get("report_metadata") or {}).get("fiscal_year")
+        or 2024
+    )
+    pages = report_data.get("pages") or []
+    header_line = f"BÁO CÁO THƯỜNG NIÊN {fiscal_year} - {company_name} ({ticker})"
 
-    # build embedded markers block so round-tripping through extract_pages_from_pdf is exact
     embedded_blocks: List[str] = []
-    for p in pages:
-        embedded_blocks.append(
-            f"%%PAGE_START\n{p.get('clean_text') or p.get('raw_text') or ''}\n%%PAGE_END"
-        )
+    for idx, p in enumerate(pages, start=1):
+        txt = str(p.get("clean_text") or p.get("raw_text") or "")
+        embedded_blocks.append(f"%%PAGE_START\n{txt}\n%%PAGE_END")
+    if not embedded_blocks:
+        embedded_blocks.append(f"%%PAGE_START\n{header_line}\n%%PAGE_END")
     embedded_payload = "\n".join(embedded_blocks)
 
-    # Try PyMuPDF if available (with Windows Unicode font for proper Vietnamese PDF rendering)
     if _pymupdf is not None:
         try:
             unicode_font_path: Optional[str] = None
@@ -2076,9 +2489,12 @@ def generate_sample_pdf_bytes(report_id: str) -> bytes:
                     break
 
             doc = _pymupdf.open()
-            for p in pages:
+            render_pages = pages if pages else [{"page_no": 1, "clean_text": header_line}]
+            for idx, p in enumerate(render_pages, start=1):
                 page_obj = doc.new_page(width=595, height=842)
-                text_content = f"{header_line}\nTrang {p['page_no']}\n\n{p['clean_text']}"
+                page_no = p.get("page_no", idx)
+                page_txt = str(p.get("clean_text") or p.get("raw_text") or "")
+                text_content = f"{header_line}\nTrang {page_no}\n\n{page_txt}"
                 if unicode_font_path:
                     page_obj.insert_font(fontname="F0", fontfile=unicode_font_path)
                     page_obj.insert_textbox(
@@ -2099,17 +2515,27 @@ def generate_sample_pdf_bytes(report_id: str) -> bytes:
         except Exception:
             pass
 
-    # Valid minimal PDF structure with embedded UTF-8 payload for lossless round-trip extraction
     minimal_pdf = (
         "%PDF-1.4\n"
         "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
         "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
         "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>\nendobj\n"
         f"4 0 obj\n<< /Length {len(header_line)} >>\nstream\n"
-        f"BT /F1 12 Tf 50 780 Td ({rep['ticker']} Annual Report {rep['fiscal_year']}) Tj ET\n"
+        f"BT /F1 12 Tf 50 780 Td ({ticker} Annual Report {fiscal_year}) Tj ET\n"
         "endstream\nendobj\n"
         f"{embedded_payload}\n"
         "xref\n0 5\n0000000000 65535 f \n"
         "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n"
     )
     return minimal_pdf.encode("utf-8")
+
+
+def generate_sample_pdf_bytes(report_id: str) -> bytes:
+    """
+    Generates downloadable PDF bytes for a built-in sample report by report_id or ticker.
+    Raises KeyError if `report_id` is not a built-in sample (never silently returns another company).
+    """
+    rep = get_sample_report_by_id(report_id)
+    if rep is None:
+        raise KeyError(f"Sample report '{report_id}' not found.")
+    return generate_pdf_bytes_from_report_data(rep)

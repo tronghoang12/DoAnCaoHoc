@@ -113,6 +113,7 @@ function applyStandaloneModeUI(isStandalone) {
     if (uploadNoticeEl) {
       uploadNoticeEl.textContent = standaloneNotice;
     }
+    document.getElementById("batchStandaloneNotice")?.classList.remove("hidden");
     ["aiModeSelector", "uploadMode"].forEach((selId) => {
       const sel = document.getElementById(selId);
       if (!sel) return;
@@ -246,16 +247,64 @@ function bindEvents() {
     });
   }
 
-  // Download sample PDF
+  // Download original/report PDF
   const btnPdf = document.getElementById("btnDownloadSamplePdf");
   if (btnPdf) {
-    btnPdf.addEventListener("click", () => {
+    btnPdf.addEventListener("click", async () => {
       if (!state.currentReportId) return;
-      window.open(`/api/sample-reports/${encodeURIComponent(state.currentReportId)}/pdf`, "_blank");
+      const rid = state.currentReportId;
+      const origText = btnPdf.textContent;
+      try {
+        btnPdf.disabled = true;
+        btnPdf.textContent = "Đang tải PDF...";
+        const resp = await fetch(`/api/reports/${encodeURIComponent(rid)}/pdf`);
+        if (!resp.ok) {
+          let errDetail = `HTTP ${resp.status}`;
+          try {
+            const errJson = await resp.json();
+            if (errJson && errJson.detail) errDetail = errJson.detail;
+          } catch (_) {}
+          throw new Error(errDetail);
+        }
+        const blob = await resp.blob();
+        const disp = resp.headers.get("content-disposition") || "";
+        const meta = state.currentReportDetail?.report_metadata || {};
+        let dlName =
+          meta.has_original_pdf && meta.source_filename
+            ? String(meta.source_filename)
+            : `${rid}.pdf`;
+        const utf8M = disp.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+        const asciiM =
+          disp.match(/filename\s*=\s*"([^"]+)"/i) ||
+          disp.match(/filename\s*=\s*([^;\r\n]+)/i);
+        if (utf8M && utf8M[1]) {
+          try {
+            dlName = decodeURIComponent(utf8M[1].trim());
+          } catch (_) {}
+        } else if (asciiM && asciiM[1]) {
+          dlName = asciiM[1].trim().replace(/^"|"$/g, "");
+        }
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = dlName;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+          document.body.removeChild(a);
+          URL.revokeObjectURL(blobUrl);
+        }, 1000);
+        showToast(`Đã tải xuống tệp báo cáo: ${dlName}`);
+      } catch (err) {
+        showToast(`Không thể tải PDF báo cáo (${rid}): ${err.message}`);
+      } finally {
+        btnPdf.disabled = false;
+        btnPdf.textContent = origText;
+      }
     });
   }
 
-  // Export JSON & CSV
+  // Export JSON, CSV & Validation PDF Report
   document.getElementById("btnExportJson")?.addEventListener("click", () => {
     if (!state.currentReportId) return;
     window.open(`/api/export/${encodeURIComponent(state.currentReportId)}/json`, "_blank");
@@ -263,6 +312,35 @@ function bindEvents() {
   document.getElementById("btnExportCsv")?.addEventListener("click", () => {
     if (!state.currentReportId) return;
     window.open(`/api/export/${encodeURIComponent(state.currentReportId)}/csv`, "_blank");
+  });
+  ["btnExportValidationPdf", "btnExportValidationPdfTab2"].forEach((btnId) => {
+    document.getElementById(btnId)?.addEventListener("click", async () => {
+      try {
+        const resp = await fetch("/api/export/validation-report/pdf");
+        if (!resp.ok) {
+          let errMsg = "Tính năng xuất PDF kiểm định cần Backend Python.";
+          try {
+            const j = await resp.json();
+            if (j && j.detail) errMsg = j.detail;
+          } catch (_) {}
+          throw new Error(errMsg);
+        }
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "Bao_Cao_Kiem_Dinh_He_Thong_DTI.pdf";
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+        }, 1000);
+        showToast("Đã tải xuống PDF Báo cáo Kiểm định Hệ thống!");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
   });
 
   // Table filters
@@ -307,6 +385,19 @@ function bindEvents() {
   if (uploadForm) {
     uploadForm.addEventListener("submit", handleUploadSubmit);
   }
+
+  // Batch Upload Modal
+  const batchModal = document.getElementById("batchAnalyzeModal");
+  document.getElementById("btnOpenBatchModal")?.addEventListener("click", () => {
+    batchModal?.classList.remove("hidden");
+  });
+  document.getElementById("btnCloseBatchModal")?.addEventListener("click", () => {
+    batchModal?.classList.add("hidden");
+  });
+  document.getElementById("btnCancelBatchModal")?.addEventListener("click", () => {
+    batchModal?.classList.add("hidden");
+  });
+  document.getElementById("batchAnalyzeForm")?.addEventListener("submit", handleBatchSubmit);
 }
 
 function renderReportSelector() {
@@ -374,6 +465,17 @@ function renderCurrentReportAllViews() {
   document.getElementById("metaChunks").textContent = meta.total_chunks ?? 0;
   document.getElementById("metaRelevantChunks").textContent = meta.relevant_chunks_count ?? 0;
 
+  const btnPdfEl = document.getElementById("btnDownloadSamplePdf");
+  if (btnPdfEl) {
+    if (meta.has_original_pdf && meta.source_filename) {
+      btnPdfEl.title = `Tải đúng tệp PDF gốc đã tải lên: ${meta.source_filename}`;
+    } else if (meta.source_filename) {
+      btnPdfEl.title = `Tải bản PDF tạo từ tệp đã tải lên: ${meta.source_filename}`;
+    } else {
+      btnPdfEl.title = "Tải tệp PDF báo cáo thường niên của doanh nghiệp đang chọn";
+    }
+  }
+
   // 4 KPI Cards (strictly distinguish 0 from null/undefined)
   const rawDti =
     overall.dti_ar_score_100 !== undefined ? overall.dti_ar_score_100 : d.dti_ar_score;
@@ -424,6 +526,7 @@ function renderCurrentReportAllViews() {
 
   renderPillarChart(overall, indicators);
   renderIndustryComparisonChart();
+  renderCompanyTimeline(meta.ticker || d.ticker);
   renderIndicatorsTable();
   renderFieldReliabilityChart(indicators);
   renderNerInspectorTab();
@@ -1074,6 +1177,58 @@ function renderValidationMetricsTab() {
       </table>
     `;
   }
+
+  // Calibration (ECE/Brier) & Multi-Reviewer Inter-Annotator Agreement
+  const calEl = document.getElementById("calibrationAndIaaContainer");
+  if (calEl) {
+    const cal = v.calibration_summary || {};
+    const iaa = v.inter_annotator_agreement || {};
+    const revSum = v.reviewers_summary || {};
+    const bins = (cal.bins || []).filter((b) => Number(b.count || 0) > 0);
+    const eceStr = isValidNum(cal.ece) ? Number(cal.ece).toFixed(4) : "Chưa đủ dữ liệu";
+    const brierStr = isValidNum(cal.brier_score) ? Number(cal.brier_score).toFixed(4) : "Chưa đủ dữ liệu";
+    const iaaKappaStr = isValidNum(iaa.cohen_kappa_weighted)
+      ? Number(iaa.cohen_kappa_weighted).toFixed(4)
+      : "Chưa đủ cặp 2+ chuyên gia";
+
+    calEl.innerHTML = `
+      <div class="sub-grid-2">
+        <div>
+          <h4 class="section-subtitle">Hiệu chuẩn Độ tin cậy (Reliability Calibration — ECE = ${escapeHtml(eceStr)}, Brier = ${escapeHtml(brierStr)})</h4>
+          ${
+            bins.length === 0
+              ? `<p class="rationale-text">Cần ít nhất 1 cặp đối chứng AI–Chuyên gia để tính đường cong hiệu chuẩn thực nghiệm.</p>`
+              : `<table class="data-table"><thead><tr><th>Khoảng R_k</th><th>Số mẫu</th><th>Độ tự tin TB</th><th>Độ khớp thực</th><th>Lệch (Gap)</th></tr></thead><tbody>
+                ${bins
+                  .map(
+                    (b) => `<tr>
+                      <td><code>${escapeHtml(b.range_label)}</code></td>
+                      <td>${b.count}</td>
+                      <td>${fmtPct(b.mean_confidence, 1, true)}</td>
+                      <td>${fmtPct(b.empirical_accuracy, 1, true)}</td>
+                      <td>${fmtNum(b.calibration_gap, 3)}</td>
+                    </tr>`
+                  )
+                  .join("")}
+                </tbody></table>`
+          }
+        </div>
+        <div>
+          <h4 class="section-subtitle">Đồng thuận Đa Chuyên gia Mù (Blind Multi-Reviewer IAA)</h4>
+          <p class="rationale-text" style="margin-bottom:8px;">
+            Số chuyên gia đã tham gia duyệt: <strong>${revSum.distinct_reviewers_count || 0}</strong> |
+            Số cặp chéo cùng chỉ báo: <strong>${iaa.total_pairs || 0}</strong> |
+            Kappa đa chuyên gia (IAA): <strong>${escapeHtml(iaaKappaStr)}</strong>
+          </p>
+          ${
+            Array.isArray(revSum.reviewer_names) && revSum.reviewer_names.length > 0
+              ? `<div>${revSum.reviewer_names.map((n) => `<span class="badge badge-info" style="margin-right:6px;">${escapeHtml(n)}</span>`).join("")}</div>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
+  }
 }
 
 function renderNerInspectorTab() {
@@ -1154,6 +1309,13 @@ function renderNerInspectorTab() {
           ? Boolean(c.is_dti_relevant)
           : isValidNum(rawProb) && Number(rawProb) >= 0.5;
       const entities = c.detected_entities || c.entities || {};
+      const ctxLabel = c.context_label || "GENERAL_OPERATIONS";
+      const ctxBadge =
+        c.is_macro_or_b2b_noise || ctxLabel === "MACRO_INDUSTRY_BOILERPLATE" || ctxLabel === "VENDOR_B2B_CONTRACT"
+          ? `<div style="margin-top:4px;"><span class="badge badge-warning">${escapeHtml(ctxLabel)}</span></div>`
+          : ctxLabel === "INTERNAL_DX"
+            ? `<div style="margin-top:4px;"><span class="badge badge-info">INTERNAL_DX</span></div>`
+            : "";
       return `
       <tr>
         <td><code>${escapeHtml(c.chunk_id || "")}</code></td>
@@ -1169,6 +1331,7 @@ function renderNerInspectorTab() {
               ${isRel ? "DTI Relevant (1)" : "Nhiễu kế toán (0)"}
             </span>
           </div>
+          ${ctxBadge}
         </td>
         <td>
           <div style="font-size:13px; line-height:1.6;">${escapeHtml(c.text || "")}</div>
@@ -1316,6 +1479,129 @@ async function handleUploadSubmit(e) {
     if (submitBtn) {
       submitBtn.disabled = false;
       submitBtn.textContent = "Bắt đầu Phân tích 18 Nhãn DTI";
+    }
+  }
+}
+
+async function renderCompanyTimeline(ticker) {
+  const container = document.getElementById("companyTimelineContainer");
+  const badge = document.getElementById("companyTimelineTickerBadge");
+  if (!container) return;
+  const cleanTicker = String(ticker || "").trim().toUpperCase();
+  if (badge) badge.textContent = cleanTicker || "--";
+  if (!cleanTicker) {
+    container.innerHTML = "<p class='rationale-text'>Chưa xác định mã doanh nghiệp.</p>";
+    return;
+  }
+  try {
+    const data = await fetchJson(
+      `/api/analytics/company/${encodeURIComponent(cleanTicker)}/timeline`
+    );
+    const pts = data.timeline || [];
+    const anomalies = data.anomalies || [];
+    if (pts.length === 0) {
+      container.innerHTML = "<p class='rationale-text'>Chưa có báo cáo theo năm cho mã doanh nghiệp này.</p>";
+      return;
+    }
+    const netStr = isValidNum(data.net_dti_change)
+      ? `Biến động tích lũy: <strong>${Number(data.net_dti_change) >= 0 ? "+" : ""}${Number(data.net_dti_change).toFixed(2)}</strong> điểm DTI`
+      : "Tải lên thêm năm khác cùng mã DN để tự động tính tăng trưởng YoY";
+
+    const rowsHtml = pts
+      .map((p) => {
+        const dtiVal = isValidNum(p.dti_ar_score) ? `${Number(p.dti_ar_score).toFixed(2)} / 100` : "Chưa đủ DL";
+        const deltaStr = isValidNum(p.delta_dti_yoy)
+          ? `<span class="badge ${Number(p.delta_dti_yoy) >= 0 ? "badge-success" : "badge-danger"}">${Number(p.delta_dti_yoy) >= 0 ? "+" : ""}${Number(p.delta_dti_yoy).toFixed(2)} YoY</span>`
+          : `<span class="badge badge-info">Mốc đầu</span>`;
+        const fillPct = isValidNum(p.dti_ar_score) ? Math.min(100, Math.max(0, Number(p.dti_ar_score))) : 0;
+        return `
+          <div class="pillar-bar-row" style="cursor:pointer;" onclick="loadReportDetail('${escapeHtml(p.report_id)}')">
+            <div class="pillar-bar-top">
+              <span><strong>Năm ${p.fiscal_year}</strong> — ${escapeHtml(p.maturity_level || p.analysis_status || "")} ${deltaStr}</span>
+              <span>DTI: <strong>${dtiVal}</strong> | R: <strong>${fmtPct(p.reliability_rate, 1, false, "0.0%")}</strong></span>
+            </div>
+            <div class="pillar-track"><div class="pillar-fill" style="width:${fillPct}%"></div></div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const anomalyHtml =
+      anomalies.length > 0
+        ? `<div style="margin-top:10px; padding:8px 12px; border-radius:8px; background:#fef3c7; border:1px solid #f59e0b; color:#92400e; font-size:13px;">
+            <strong>Cảnh báo biến động bất thường YoY:</strong>
+            ${anomalies.map((a) => `<div>• ${escapeHtml(a.message)}</div>`).join("")}
+          </div>`
+        : "";
+
+    container.innerHTML = `<div class="rationale-text" style="margin-bottom:8px;">${netStr}</div>${rowsHtml}${anomalyHtml}`;
+  } catch (err) {
+    container.innerHTML = `<p class='rationale-text'>Chưa có chuỗi thời gian cho ${escapeHtml(cleanTicker)} (${escapeHtml(err.message)}).</p>`;
+  }
+}
+
+async function handleBatchSubmit(e) {
+  e.preventDefault();
+  const btn = document.getElementById("btnSubmitBatch");
+  const summaryEl = document.getElementById("batchResultSummary");
+  const filesInput = document.getElementById("batchFiles");
+  if (!filesInput || !filesInput.files || filesInput.files.length === 0) {
+    showToast("Vui lòng chọn ít nhất 1 tệp (.pdf, .docx, .html, .txt hoặc .zip).");
+    return;
+  }
+
+  const formData = new FormData(e.target);
+  try {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Đang xử lý hàng loạt...";
+    }
+    const resp = await fetch("/api/batch-analyze", {
+      method: "POST",
+      body: formData,
+    });
+    const payload = await resp.json();
+    if (!resp.ok) {
+      throw new Error(payload.detail || "Lỗi phân tích hàng loạt.");
+    }
+    const results = payload.results || [];
+    if (summaryEl) {
+      summaryEl.classList.remove("hidden");
+      summaryEl.innerHTML = `
+        <div class="badge badge-success" style="margin-bottom:8px;">
+          Job ${escapeHtml(payload.job_id || "")} — Hoàn tất ${payload.completed_files || 0}/${payload.total_files || results.length} tài liệu
+        </div>
+        <div class="table-responsive" style="max-height:220px; overflow:auto;">
+          <table class="data-table">
+            <thead><tr><th>Tệp</th><th>Mã / Năm</th><th>Trạng thái</th><th>DTI_AR</th></tr></thead>
+            <tbody>
+              ${results
+                .map(
+                  (r) => `<tr>
+                    <td>${escapeHtml(r.filename || "")}</td>
+                    <td>${escapeHtml(r.ticker || "--")} (${escapeHtml(r.fiscal_year || "")})</td>
+                    <td><span class="badge ${r.status === "OK" ? "badge-success" : "badge-danger"}">${escapeHtml(r.analysis_status || r.status)}</span></td>
+                    <td><strong>${isValidNum(r.dti_ar_score) ? Number(r.dti_ar_score).toFixed(2) : "Chưa đủ DL"}</strong></td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+    await refreshGlobalSummariesAndValidation();
+    const firstOk = results.find((r) => r.report_id);
+    if (firstOk && firstOk.report_id) {
+      await loadReportDetail(firstOk.report_id);
+    }
+    showToast(`Hoàn tất phân tích hàng loạt (${payload.completed_files || 0} báo cáo)!`);
+  } catch (err) {
+    showToast("Phân tích hàng loạt: " + err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Chạy Phân tích Hàng loạt";
     }
   }
 }

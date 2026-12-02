@@ -1213,3 +1213,130 @@ def compute_system_validation_metrics(
         "paired_report_count": m,
         "meets_thesis_thresholds": meets_thesis_thresholds,
     }
+
+
+def compute_reliability_calibration_bins(
+    records: List[Dict[str, Any]], num_bins: int = 5
+) -> Dict[str, Any]:
+    """
+    Computes Reliability Diagram bins, Expected Calibration Error (ECE), MCE, and Brier Score
+    from observed (confidence, is_correct) pairs without inventing missing observations.
+    """
+    valid: List[Tuple[float, float]] = []
+    for rec in records or []:
+        conf = rec.get("confidence", rec.get("field_reliability_score"))
+        corr = rec.get("is_correct")
+        if conf is None or corr is None:
+            continue
+        c_val = max(0.0, min(1.0, float(conf)))
+        y_val = 1.0 if bool(corr) else 0.0
+        valid.append((c_val, y_val))
+
+    n_total = len(valid)
+    if n_total == 0:
+        return {
+            "ece": None,
+            "mce": None,
+            "brier_score": None,
+            "total_samples": 0,
+            "bins": [],
+            "status": "INSUFFICIENT_DATA",
+        }
+
+    k_bins = max(2, min(10, int(num_bins)))
+    step = 1.0 / k_bins
+    bins_out: List[Dict[str, Any]] = []
+    ece_acc = 0.0
+    mce_val = 0.0
+
+    for b_idx in range(k_bins):
+        low = round(b_idx * step, 4)
+        high = round((b_idx + 1) * step, 4)
+        if b_idx < k_bins - 1:
+            in_bin = [(c, y) for c, y in valid if low <= c < high]
+        else:
+            in_bin = [(c, y) for c, y in valid if low <= c <= 1.0]
+        cnt = len(in_bin)
+        if cnt == 0:
+            bins_out.append(
+                {
+                    "bin_index": b_idx,
+                    "range_label": f"[{low:.1f}, {high:.1f}]",
+                    "lower": low,
+                    "upper": high,
+                    "count": 0,
+                    "mean_confidence": None,
+                    "empirical_accuracy": None,
+                    "calibration_gap": None,
+                }
+            )
+            continue
+        mean_conf = sum(c for c, _ in in_bin) / cnt
+        emp_acc = sum(y for _, y in in_bin) / cnt
+        gap = abs(emp_acc - mean_conf)
+        ece_acc += (cnt / n_total) * gap
+        mce_val = max(mce_val, gap)
+        bins_out.append(
+            {
+                "bin_index": b_idx,
+                "range_label": f"[{low:.1f}, {high:.1f}]",
+                "lower": low,
+                "upper": high,
+                "count": cnt,
+                "mean_confidence": round(mean_conf, 4),
+                "empirical_accuracy": round(emp_acc, 4),
+                "calibration_gap": round(gap, 4),
+            }
+        )
+
+    brier = sum((c - y) ** 2 for c, y in valid) / n_total
+    return {
+        "ece": round(ece_acc, 4),
+        "mce": round(mce_val, 4),
+        "brier_score": round(brier, 4),
+        "total_samples": n_total,
+        "bins": bins_out,
+        "status": "VALID",
+    }
+
+
+def compute_inter_annotator_agreement(
+    review_pairs: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Computes blind multi-reviewer Inter-Annotator Agreement (Quadratic Weighted Kappa,
+    exact match, within-1 match, MAE) between reviewer_a and reviewer_b ratings in {0..3}.
+    """
+    scores_a: List[int] = []
+    scores_b: List[int] = []
+    for item in review_pairs or []:
+        ra = item.get("reviewer_a")
+        rb = item.get("reviewer_b")
+        if ra is None or rb is None:
+            continue
+        scores_a.append(max(0, min(3, int(round(float(ra))))))
+        scores_b.append(max(0, min(3, int(round(float(rb))))))
+
+    n = len(scores_a)
+    if n == 0:
+        return {
+            "cohen_kappa_weighted": None,
+            "exact_agreement": None,
+            "within1_agreement": None,
+            "mae": None,
+            "total_pairs": 0,
+            "status": "INSUFFICIENT_EXPERT_DATA",
+        }
+
+    kappa_w = _compute_quadratic_weighted_kappa(scores_a, scores_b)
+    exact = sum(1 for a, b in zip(scores_a, scores_b) if a == b) / n
+    within1 = sum(1 for a, b in zip(scores_a, scores_b) if abs(a - b) <= 1) / n
+    mae = sum(abs(a - b) for a, b in zip(scores_a, scores_b)) / n
+    return {
+        "cohen_kappa_weighted": kappa_w,
+        "exact_agreement": round(exact, 4),
+        "within1_agreement": round(within1, 4),
+        "mae": round(mae, 4),
+        "total_pairs": n,
+        "status": "VALID",
+    }

@@ -24,8 +24,11 @@
           <span class="status-dot"></span>
           <span id="systemStatusText">PhoBERT + Hybrid RAG-LLM Sẵn sàng</span>
         </div>
+        <button class="btn btn-outline" id="btnOpenBatchModal" style="background:rgba(255,255,255,0.12); color:#ffffff; border-color:rgba(255,255,255,0.35);">
+          + Phân tích Hàng loạt (Batch/ZIP)
+        </button>
         <button class="btn btn-primary" id="btnOpenUploadModal">
-          + Tải lên Báo cáo mới (PDF / Văn bản)
+          + Tải lên Báo cáo mới (PDF / DOCX / HTML / TXT)
         </button>
       </div>
     </div>
@@ -41,7 +44,7 @@
           <button class="btn btn-outline" id="btnReanalyzeCurrent" title="Chạy lại pipeline phân tích cho báo cáo đang chọn">
             Phân tích lại
           </button>
-          <button class="btn btn-outline" id="btnDownloadSamplePdf" title="Tải tệp PDF gốc của báo cáo mẫu">
+          <button class="btn btn-outline" id="btnDownloadSamplePdf" title="Tải tệp PDF báo cáo thường niên gốc đã tải lên (hoặc báo cáo mẫu)">
             Tải PDF Báo cáo
           </button>
         </div>
@@ -58,10 +61,11 @@
       </div>
 
       <div class="control-group export-group">
-        <label>Xuất dữ liệu 18 Nhãn:</label>
+        <label>Xuất dữ liệu 18 Nhãn &amp; Kiểm định:</label>
         <div class="btn-row">
           <button class="btn btn-secondary" id="btnExportJson">JSON 18 Nhãn</button>
           <button class="btn btn-secondary" id="btnExportCsv">CSV Báo cáo</button>
+          <button class="btn btn-secondary" id="btnExportValidationPdf" title="Xuất báo cáo PDF kiểm định hệ thống trực tiếp từ CSDL">PDF Kiểm định</button>
         </div>
       </div>
     </div>
@@ -188,6 +192,20 @@
           <div class="card-body">
             <div id="industryComparisonContainer" class="industry-comp-container"></div>
           </div>
+        </div>
+      </div>
+
+      <!-- Longitudinal Timeline Card -->
+      <div class="card" id="companyTimelineCard">
+        <div class="card-header table-header-bar">
+          <div>
+            <h3>Xu hướng Chuyển đổi số Đa năm (Timeline 2022–2025 &amp; Cảnh báo Bất thường)</h3>
+            <span class="card-subtitle">Theo dõi biến động DTI_AR theo từng năm báo cáo của doanh nghiệp đang chọn</span>
+          </div>
+          <span class="badge badge-info" id="companyTimelineTickerBadge">--</span>
+        </div>
+        <div class="card-body">
+          <div id="companyTimelineContainer" class="rationale-text">Đang tải chuỗi thời gian...</div>
         </div>
       </div>
 
@@ -319,11 +337,14 @@
 
       <!-- Table 3.5 System Validation Dashboard -->
       <div class="card">
-        <div class="card-header">
-          <h3>Bảng Kiểm định Độ tin cậy Hệ thống — 3 Tầng Kiểm chứng (Bảng 3.5 Báo cáo Thực tập MP Transformation)</h3>
-          <span class="card-subtitle">
-            Kiểm định thực nghiệm trên tập Báo cáo Thường niên đối chiếu với Điểm chuẩn Chuyên gia (Ground-Truth HITL)
-          </span>
+        <div class="card-header table-header-bar">
+          <div>
+            <h3>Bảng Kiểm định Độ tin cậy Hệ thống — 3 Tầng Kiểm chứng (Bảng 3.5 Báo cáo Thực tập MP Transformation)</h3>
+            <span class="card-subtitle">
+              Kiểm định thực nghiệm trên tập Báo cáo Thường niên đối chiếu với Điểm chuẩn Chuyên gia (Ground-Truth HITL)
+            </span>
+          </div>
+          <button class="btn btn-outline" id="btnExportValidationPdfTab2">Xuất PDF Kiểm định</button>
         </div>
         <div class="card-body">
           <div class="table-responsive">
@@ -352,6 +373,8 @@
               <div id="perReportValidationTable" class="table-responsive"></div>
             </div>
           </div>
+
+          <div id="calibrationAndIaaContainer" class="mt-16"></div>
         </div>
       </div>
     </section>
@@ -576,8 +599,8 @@
         </div>
 
         <div class="form-field">
-          <label for="uploadFile">Chọn Tệp Báo cáo Thường niên (.pdf, .txt, .md)</label>
-          <input type="file" id="uploadFile" name="file" class="form-input" accept=".pdf,.txt,.md" />
+          <label for="uploadFile">Chọn Tệp Báo cáo Thường niên (.pdf, .docx, .html, .txt, .md)</label>
+          <input type="file" id="uploadFile" name="file" class="form-input" accept=".pdf,.docx,.html,.htm,.txt,.md" />
         </div>
 
         <div class="form-field">
@@ -596,6 +619,58 @@
           <button type="submit" class="btn btn-primary" id="btnSubmitUpload">
             Bắt đầu Phân tích 18 Nhãn DTI
           </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 3: BATCH UPLOAD & ZIP ARCHIVE ANALYSIS -->
+  <div class="modal-backdrop hidden" id="batchAnalyzeModal">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3>Phân tích Hàng loạt Nhiều Báo cáo (.pdf, .docx, .html, .txt, .zip)</h3>
+          <p class="modal-subtitle">Tự động nhận diện mã DN &amp; năm từ tên tệp (VD: FPT_2025.pdf) và tổng hợp vào CSDL</p>
+        </div>
+        <button class="modal-close" id="btnCloseBatchModal">&times;</button>
+      </div>
+      <form id="batchAnalyzeForm" class="modal-body">
+        <div id="batchStandaloneNotice" class="hidden" style="margin-bottom:10px; padding:10px; border-radius:8px; background:#fef3c7; border:1px solid #f59e0b; color:#92400e; font-size:13px;">
+          Lưu ý: Phân tích hàng loạt nhiều tệp/ZIP yêu cầu kết nối máy chủ Backend Python (FastAPI).
+        </div>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="batchTickerPrefix">Tiền tố Mã DN mặc định</label>
+            <input type="text" id="batchTickerPrefix" name="ticker_prefix" class="form-input" value="DN" />
+          </div>
+          <div class="form-field">
+            <label for="batchYear">Năm Báo cáo mặc định</label>
+            <select id="batchYear" name="fiscal_year" class="form-select">
+              <option value="2025" selected>2025</option>
+              <option value="2024">2024</option>
+              <option value="2023">2023</option>
+              <option value="2022">2022</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="batchIndustry">Ngành nghề mục tiêu mặc định</label>
+            <select id="batchIndustry" name="industry_id" class="form-select">
+              <option value="NH">NH — Ngân hàng – Tài chính</option>
+              <option value="CN" selected>CN — Công nghệ – Viễn thông</option>
+              <option value="SX">SX — Sản xuất – Bán lẻ</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="batchFiles">Chọn nhiều tệp hoặc tệp nén .ZIP</label>
+            <input type="file" id="batchFiles" name="files" class="form-input" multiple accept=".pdf,.docx,.html,.htm,.txt,.md,.zip" />
+          </div>
+        </div>
+        <div id="batchResultSummary" class="hidden" style="margin-top:12px;"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline" id="btnCancelBatchModal">Đóng</button>
+          <button type="submit" class="btn btn-primary" id="btnSubmitBatch">Chạy Phân tích Hàng loạt</button>
         </div>
       </form>
     </div>

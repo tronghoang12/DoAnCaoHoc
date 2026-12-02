@@ -154,3 +154,17 @@ Hệ thống tính toán các chỉ số kiểm định hoàn toàn theo công t
    - Nếu số cặp quan sát $< 2$ hoặc phương sai một phía bằng $0$: trả về `None` (`"INSUFFICIENT_DATA"`). Bảo toàn chính xác mọi giá trị âm (ví dụ $\rho_s = -1.0$ khi hai báo cáo đảo ngược thứ hạng hoàn toàn).
 5. **Hiệu năng Phân loại Nhị phân ($Precision, Recall, F_1\text{-score}, Accuracy$)**:
    - Khi không có tập dữ liệu đánh giá có nhãn: trả về `precision = None, recall = None, f1 = None, accuracy = None, status = "INSUFFICIENT_DATA"`.
+
+---
+
+## 8. Bổ sung Kiến trúc Kiểm định Nâng cao (Calibration, Blind IAA & Bộ lọc Chủ thể)
+
+1. **Hiệu chuẩn Độ tin cậy (Reliability Calibration / ECE & Brier Score):**
+   - Chia các trường đã đối chứng thành $B = 5$ khoảng độ tin cậy $R_k \in [0, 1]$ (`[0.0, 0.2)`, ..., `[0.8, 1.0]`), tính sai số hiệu chuẩn kỳ vọng:
+     $$\text{ECE} = \sum_{b=1}^{B} \frac{|B_b|}{N} \left|\text{acc}(B_b) - \text{conf}(B_b)\right|, \quad \text{Brier} = \frac{1}{N}\sum_{i=1}^{N}(R_{k,i} - y_i)^2$$
+   - Khi $N = 0$ (chưa có cặp duyệt): trả về `ece = None`, `status = "INSUFFICIENT_DATA"`.
+2. **Đồng thuận Đa Chuyên gia Mù (Blind Multi-Reviewer Inter-Annotator Agreement):**
+   - Bảng `indicator_review_history` ghi nhận tách biệt từng `reviewer_name` theo `(report_id, field_code)`. Khi $\ge 2$ chuyên gia độc lập cùng đánh giá một chỉ báo, hệ thống tính $\kappa_w$ giữa các cặp chuyên gia (`inter_annotator_agreement`).
+3. **Phân loại Ngữ cảnh Chủ thể & Ngưỡng Đọc Tài liệu Đa trang:**
+   - Bộ lọc `classify_chunk_context` tách biệt `INTERNAL_DX` khỏi đoạn nền kinh tế vĩ mô (`MACRO_INDUSTRY_BOILERPLATE`) và hợp đồng bán giải pháp CNTT bên thứ ba (`VENDOR_B2B_CONTRACT`).
+   - Tài liệu nhiều trang ($\ge 10$ trang) có tỷ lệ trang đọc được $< 15\%$ hoặc $< 5.000$ ký tự (khi tỷ lệ $< 40\%$) hoặc chỉ chứa khung chữ ký số CA được gắn nhãn `INSUFFICIENT_DATA` (`LOW_READABLE_PAGE_COVERAGE_OCR_REQUIRED` / `SIGNATURE_STAMP_ONLY`).

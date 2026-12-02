@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime
 import json
 import math
+import os
 import re
 import unicodedata
 import urllib.error
@@ -25,6 +26,7 @@ from backend.dti_schema import (
 )
 from backend.nlp_phobert_ner import (
     PhoBERTFilter,
+    classify_chunk_context,
     extract_dti_entities,
     segment_vietnamese_words,
 )
@@ -415,6 +417,22 @@ NEGATION_PHRASES = (
     "chưa đưa vào",
 )
 
+# Positive compliance/security absence phrases must NEVER trigger VERIFIED_ZERO negation
+POSITIVE_ABSENCE_SECURITY_RE = re.compile(
+    r"(?:chưa\s+(?:ghi nhận|có|xảy ra|phát sinh)|không\s+(?:ghi nhận|có|xảy ra|phát sinh|để xảy ra))\s+"
+    r"(?:bất kỳ\s+)?(?:sự cố|vi phạm|khiếu nại|rủi ro|tấn công|thất thoát|rò rỉ|gián đoạn|lỗi bảo mật|mất an toàn)",
+    flags=re.IGNORECASE,
+)
+
+
+def _clause_has_true_negation(norm_clause: str) -> bool:
+    """Checks for feature negation after stripping positive security/zero-incident phrases."""
+    if not norm_clause:
+        return False
+    cleaned = POSITIVE_ABSENCE_SECURITY_RE.sub(" ", norm_clause)
+    return any(neg in cleaned for neg in NEGATION_PHRASES)
+
+
 PLAN_TARGET_PHRASES = (
     "dự kiến",
     "kế hoạch",
@@ -435,21 +453,27 @@ PLAN_TARGET_PHRASES = (
     "sắp tới",
     "đang xây dựng lộ trình",
     "đã xây dựng kế hoạch",
+    "will implement",
+    "planned",
+    "roadmap",
 )
 
 FUTURE_YEAR_CONTEXT_RE = re.compile(
-    r"\b(?:năm|đến|đến năm|giai đoạn|trong năm)\s+(20(?:2[6-9]|3[0-5]))\b",
+    r"\b(?:năm|đến|đến năm|giai đoạn|trong năm|by|through)\s+(20(?:2[6-9]|3[0-5]))\b",
     flags=re.IGNORECASE,
 )
 
 ACTIVE_DEPLOYMENT_PHRASES = (
     "đã triển khai",
     "đang triển khai",
+    "được triển khai",
     "đã vận hành",
     "đang vận hành",
     "đưa vào vận hành",
     "vận hành chính thức",
     "vận hành đồng bộ",
+    "vận hành hiệu quả",
+    "chính thức hoạt động",
     "đã hoàn thành",
     "hoàn thành triển khai",
     "hoàn thành xây dựng",
@@ -457,11 +481,22 @@ ACTIVE_DEPLOYMENT_PHRASES = (
     "hoàn thành vận hành",
     "đã áp dụng",
     "đang áp dụng",
+    "được ứng dụng",
     "đã thành lập",
     "trực tiếp chỉ đạo",
     "đã xây dựng và vận hành",
+    "đã xây dựng",
+    "đã thiết lập",
     "đã trang bị",
     "đã chuyển dịch",
+    "đã tích hợp",
+    "đã kết nối",
+    "kết nối thành công",
+    "đạt chứng nhận",
+    "được cấp chứng nhận",
+    "duy trì vận hành",
+    "ra mắt",
+    "đưa ra thị trường",
     "đã phê duyệt và triển khai",
     "đã phê duyệt và đang triển khai",
     "đã phê duyệt và giải ngân",
@@ -472,6 +507,11 @@ ACTIVE_DEPLOYMENT_PHRASES = (
     "đã thử nghiệm",
     "triển khai thử nghiệm",
     "triển khai pilot",
+    "implemented",
+    "deployed",
+    "launched",
+    "certified",
+    "in production",
 )
 
 DEPLOYMENT_VERBS = list(ACTIVE_DEPLOYMENT_PHRASES)
@@ -485,7 +525,7 @@ def _clause_has_active_deployment(norm_clause: str) -> bool:
     """
     if not norm_clause:
         return False
-    if any(neg in norm_clause for neg in NEGATION_PHRASES):
+    if _clause_has_true_negation(norm_clause):
         return False
     # Exclude pure plan-building phrases
     if any(
@@ -518,7 +558,7 @@ def _clause_has_active_deployment(norm_clause: str) -> bool:
     if any(v in norm_clause for v in ACTIVE_DEPLOYMENT_PHRASES):
         return True
 
-    # Check standalone "áp dụng", "thử nghiệm", "pilot", "vận hành" when not governed by plan/future markers
+    # Check standalone deployment/execution verbs when NOT governed by plan/future markers
     has_future_marker = any(
         p in norm_clause
         for p in (
@@ -537,11 +577,14 @@ def _clause_has_active_deployment(norm_clause: str) -> bool:
             "hướng tới",
             "trong tương lai",
             "sắp tới",
+            "will ",
+            "planned",
+            "roadmap",
         )
     ) or bool(FUTURE_YEAR_CONTEXT_RE.search(norm_clause))
 
     if not has_future_marker and re.search(
-        r"(?<![\wÀ-ỹ])(?:áp dụng|thử nghiệm|pilot|vận hành)(?![\wÀ-ỹ])",
+        r"(?<![\wÀ-ỹ])(?:áp dụng|thử nghiệm|pilot|vận hành|số hóa|tự động hóa|kết nối|xử lý|phục vụ|tích hợp|nâng cấp|operational)(?![\wÀ-ỹ])",
         norm_clause,
     ):
         return True
@@ -632,7 +675,7 @@ def classify_evidence_modality(text: str) -> Dict[str, Any]:
 
     for cl in clauses:
         norm_cl = _normalize_vi(cl)
-        cl_neg = any(neg in norm_cl for neg in NEGATION_PHRASES)
+        cl_neg = _clause_has_true_negation(norm_cl)
         cl_active = _clause_has_active_deployment(norm_cl)
         cl_plan = _clause_has_future_plan(norm_cl)
 
@@ -835,21 +878,107 @@ def _score_indicator_local_builtin(
             "rationale": empty_rationale,
         }
 
-    best = retrieved_chunks[0]
-    ret_score = float(best.get("retrieval_score", 0.0))
-    sem_score = float(best.get("semantic_overlap_score", 0.0))
-    phobert_prob = float(best.get("phobert_prob", 0.0))
-    chunk_text = str(best.get("text", ""))
-    raw_page_qual = best.get("text_quality")
-    if raw_page_qual is None:
-        raw_page_qual = best.get("ocr_confidence")
-    pdf_page_quality = float(raw_page_qual) if raw_page_qual is not None else 1.0
+    first_chunk = retrieved_chunks[0]
+    top_ret = float(first_chunk.get("retrieval_score", 0.0))
+    top_prob = float(first_chunk.get("phobert_prob", 0.0))
+    raw_top_qual = first_chunk.get("text_quality")
+    if raw_top_qual is None:
+        raw_top_qual = first_chunk.get("ocr_confidence")
+    top_page_qual = float(raw_top_qual) if raw_top_qual is not None else 1.0
 
-    # Rule 0: No relevant evidence for this specific indicator
-    if ret_score < 0.22 or sem_score < 0.12 or phobert_prob < 0.45:
+    # Evaluate Top-3 retrieved chunks so multi-page evidence is aggregated rather than
+    # relying blindly on retrieved_chunks[0] (fixes QM_ZERO_CHUNK_SUPPRESSION & multi-page miss).
+    candidates: List[Dict[str, Any]] = []
+    suppressed_reason = ""
+    for rank_idx, cand in enumerate(retrieved_chunks[:3]):
+        c_ret = float(cand.get("retrieval_score", 0.0))
+        c_sem = float(cand.get("semantic_overlap_score", 0.0))
+        c_prob = float(cand.get("phobert_prob", 0.0))
+        c_text = str(cand.get("text", ""))
+        if c_ret < 0.20 or c_sem < 0.12:
+            if rank_idx == 0 and not suppressed_reason:
+                suppressed_reason = f"độ khớp ngữ nghĩa RAG = {c_ret:.2f} < ngưỡng 0.20"
+            continue
+        if c_prob < 0.30 and c_sem < 0.25:
+            if rank_idx == 0 and not suppressed_reason:
+                suppressed_reason = f"xác suất lọc PhoBERT = {c_prob:.2f} và độ khớp từ khóa = {c_sem:.2f} thấp"
+            continue
+        if rank_idx > 0 and c_ret < max(0.22, top_ret * 0.70):
+            continue
+
+        c_ctx_label = str(cand.get("context_label") or "")
+        if not c_ctx_label:
+            c_ctx_label = str(classify_chunk_context(c_text, cand.get("detected_entities"))["context_label"])
+        if c_ctx_label in ("MACRO_INDUSTRY_BOILERPLATE", "ACCOUNTING_AUDIT_NOISE"):
+            if rank_idx == 0 and not suppressed_reason:
+                suppressed_reason = f"đoạn văn mang ngữ cảnh nhiễu vĩ mô/kế toán ({c_ctx_label})"
+            continue
+        if c_ctx_label == "VENDOR_B2B_CONTRACT" and field_code != "ST3":
+            if rank_idx == 0 and not suppressed_reason:
+                suppressed_reason = "đoạn văn mô tả hợp đồng bán giải pháp B2B cho bên thứ ba, không phải CĐS nội bộ"
+            continue
+
+        c_quote = _select_verbatim_evidence_quote(c_text, indicator, industry_id)
+        q_ctx_label = str(classify_chunk_context(c_quote)["context_label"])
+        if q_ctx_label in ("MACRO_INDUSTRY_BOILERPLATE", "ACCOUNTING_AUDIT_NOISE") or (
+            q_ctx_label == "VENDOR_B2B_CONTRACT" and field_code != "ST3"
+        ):
+            if rank_idx == 0 and not suppressed_reason:
+                suppressed_reason = f"trích dẫn mang ngữ cảnh {q_ctx_label}, không phản ánh CĐS nội bộ"
+            continue
+
+        c_mod = classify_evidence_modality(c_quote)
+        c_modality = c_mod["modality"]
+        c_max_score = int(c_mod["max_score"])
+
+        c_ents = extract_dti_entities(c_quote)
+        chunk_ents = cand.get("detected_entities") or extract_dti_entities(c_text)
+        for k in ("TECH_SYS", "ORG_ROLE", "PLAN_KW", "TARGET_NUM"):
+            merged = list(c_ents.get(k, []))
+            for item in chunk_ents.get(k, []):
+                if item.lower() not in {x.lower() for x in merged}:
+                    merged.append(item)
+            c_ents[k] = merged
+        c_ents["METRIC_NUM"] = list(c_mod.get("achieved_metrics", []))
+        for t_item in c_mod.get("target_metrics", []):
+            if t_item.lower() not in {x.lower() for x in c_ents.get("TARGET_NUM", [])}:
+                c_ents.setdefault("TARGET_NUM", []).append(t_item)
+
+        if c_modality == "NEGATED":
+            c_score = 0
+        elif c_modality == "PLAN_ONLY":
+            c_score = 1
+        elif c_modality == "ACHIEVED_QUANTITATIVE" and len(c_ents["METRIC_NUM"]) > 0:
+            c_score = min(3, c_max_score)
+        elif c_modality == "DEPLOYED_PARTIAL" or len(c_ents["TECH_SYS"]) > 0 or len(c_ents["ORG_ROLE"]) > 0:
+            c_score = min(2, c_max_score) if c_max_score > 0 else 0
+        else:
+            c_score = min(1, c_max_score)
+
+        raw_pq = cand.get("text_quality")
+        if raw_pq is None:
+            raw_pq = cand.get("ocr_confidence")
+        candidates.append(
+            {
+                "chunk": cand,
+                "quote": c_quote,
+                "modality_info": c_mod,
+                "modality": c_modality,
+                "max_score": c_max_score,
+                "entities": c_ents,
+                "score": c_score,
+                "ret_score": c_ret,
+                "phobert_prob": c_prob,
+                "pdf_page_quality": float(raw_pq) if raw_pq is not None else 1.0,
+            }
+        )
+
+    # Rule 0: No qualifying evidence passed retrieval, quality, and subject/context filters
+    if not candidates:
+        reason_detail = suppressed_reason or f"độ khớp ngữ nghĩa RAG = {top_ret:.2f} < ngưỡng 0.20"
         no_ev_rationale = (
             f"Chưa ghi nhận minh chứng trực tiếp cho {field_code} ({field_name}) trong báo cáo thường niên "
-            f"(độ khớp ngữ nghĩa RAG = {ret_score:.2f} < ngưỡng 0.22)."
+            f"({reason_detail})."
         )
         return {
             "field_code": field_code,
@@ -860,34 +989,40 @@ def _score_indicator_local_builtin(
             "section_title": "",
             "source_chunk_text": "",
             "detected_entities": {"TECH_SYS": [], "ORG_ROLE": [], "PLAN_KW": [], "METRIC_NUM": [], "TARGET_NUM": []},
-            "retrieval_score": round(ret_score, 4),
-            "phobert_prob": round(phobert_prob, 4),
-            "pdf_page_quality": round(pdf_page_quality, 4),
+            "retrieval_score": round(top_ret, 4),
+            "phobert_prob": round(top_prob, 4),
+            "pdf_page_quality": round(top_page_qual, 4),
             "evidence_modality": "NO_EVIDENCE",
             "evidence_state": "NO_EVIDENCE",
             "status_flag": "NO_EVIDENCE",
             "rationale": no_ev_rationale,
         }
 
-    quote = _select_verbatim_evidence_quote(chunk_text, indicator, industry_id)
-    modality_info = classify_evidence_modality(quote)
-    modality = modality_info["modality"]
-    max_allowed_score = int(modality_info["max_score"])
+    # Pick strongest qualifying candidate across Top-3 (highest score, then retrieval score)
+    chosen = max(candidates, key=lambda item: (item["score"], item["ret_score"]))
+    best = chosen["chunk"]
+    ret_score = chosen["ret_score"]
+    phobert_prob = chosen["phobert_prob"]
+    chunk_text = str(best.get("text", ""))
+    pdf_page_quality = chosen["pdf_page_quality"]
+    quote = chosen["quote"]
+    modality_info = chosen["modality_info"]
+    modality = chosen["modality"]
+    max_allowed_score = chosen["max_score"]
+    entities = chosen["entities"]
 
-    entities = extract_dti_entities(quote)
-    chunk_entities = best.get("detected_entities") or extract_dti_entities(chunk_text)
-    for k in ("TECH_SYS", "ORG_ROLE", "PLAN_KW", "TARGET_NUM"):
-        merged = list(entities.get(k, []))
-        for item in chunk_entities.get(k, []):
-            if item.lower() not in {x.lower() for x in merged}:
-                merged.append(item)
-        entities[k] = merged
-
-    # Strictly align METRIC_NUM vs TARGET_NUM with clause modality analysis
-    entities["METRIC_NUM"] = list(modality_info.get("achieved_metrics", []))
-    for t_item in modality_info.get("target_metrics", []):
-        if t_item.lower() not in {x.lower() for x in entities.get("TARGET_NUM", [])}:
-            entities.setdefault("TARGET_NUM", []).append(t_item)
+    supporting_pages = sorted(
+        {
+            int(c["chunk"].get("page_no", 1))
+            for c in candidates
+            if c["score"] > 0 and int(c["chunk"].get("page_no", 1)) != int(best.get("page_no", 1))
+        }
+    )
+    support_note = (
+        f" (đối chiếu thêm Trang {', '.join(str(p) for p in supporting_pages[:2])})"
+        if supporting_pages
+        else ""
+    )
 
     has_metric = len(entities["METRIC_NUM"]) > 0
     has_tech = len(entities["TECH_SYS"]) > 0
@@ -908,7 +1043,7 @@ def _score_indicator_local_builtin(
         plan_preview = ", ".join((entities.get("PLAN_KW", []) + entities.get("TARGET_NUM", []))[:3]) or "định hướng/kế hoạch"
         rationale = (
             f"Mức 1 (Định hướng / Kế hoạch): Mới ở mức kế hoạch / mục tiêu dự kiến (chưa có minh chứng kết quả đã thực hiện) "
-            f"cho {field_name} tại Trang {best.get('page_no')} ({plan_preview})."
+            f"cho {field_name} tại Trang {best.get('page_no')}{support_note} ({plan_preview})."
         )
     elif modality == "ACHIEVED_QUANTITATIVE" and has_metric:
         score = min(3, max_allowed_score)
@@ -918,7 +1053,7 @@ def _score_indicator_local_builtin(
         sys_preview = ", ".join((entities["TECH_SYS"] + entities["ORG_ROLE"])[:3]) or "hệ thống số"
         rationale = (
             f"Mức 3 (Vận hành hiệu quả / Có minh chứng định lượng): Đã triển khai vận hành {sys_preview} "
-            f"kèm minh chứng định lượng cụ thể ({metric_preview}) tại Trang {best.get('page_no')}."
+            f"kèm minh chứng định lượng cụ thể ({metric_preview}) tại Trang {best.get('page_no')}{support_note}."
         )
     elif modality == "DEPLOYED_PARTIAL" or has_tech or has_org:
         score = min(2, max_allowed_score) if max_allowed_score > 0 else 0
@@ -927,7 +1062,7 @@ def _score_indicator_local_builtin(
         sys_preview = ", ".join((entities["TECH_SYS"] + entities["ORG_ROLE"])[:3]) or field_name
         rationale = (
             f"Mức 2 (Đang triển khai / Vận hành từng phần): Đã ghi nhận triển khai/vận hành ({sys_preview}) "
-            f"tại Trang {best.get('page_no')}, nhưng chưa công bố chỉ số đo lường kết quả định lượng đã đạt (METRIC_NUM)."
+            f"tại Trang {best.get('page_no')}{support_note}, nhưng chưa công bố chỉ số đo lường kết quả định lượng đã đạt (METRIC_NUM)."
         )
     else:
         score = min(1, max_allowed_score)
@@ -935,7 +1070,7 @@ def _score_indicator_local_builtin(
         status_flag = "VERIFIED" if score > 0 else "NO_EVIDENCE"
         rationale = (
             f"Mức 1 (Định hướng / Kế hoạch): Mới ở mức kế hoạch / mục tiêu dự kiến (chưa có minh chứng kết quả đã thực hiện) "
-            f"liên quan đến {field_name} tại Trang {best.get('page_no')}."
+            f"liên quan đến {field_name} tại Trang {best.get('page_no')}{support_note}."
         )
 
     # Pass true, uninflated retrieval_score and phobert_prob without artificial floor boosting
@@ -968,10 +1103,21 @@ def _call_external_llm_pillar(
     (http://localhost:11434/api/generate). Gracefully returns None on any error/timeout
     so the caller seamlessly falls back to `local_builtin`.
     """
-    cfg = llm_config or {}
+    cfg = dict(llm_config or {})
+    if mode == "local_ollama" and not cfg.get("base_url"):
+        env_ollama = os.environ.get("OLLAMA_BASE_URL", "").strip()
+        if env_ollama:
+            cfg["base_url"] = env_ollama.rstrip("/") + "/api/generate" if not env_ollama.endswith("/api/generate") else env_ollama
+    if mode == "online" and not cfg.get("api_key"):
+        model_hint = str(cfg.get("model_name") or "").lower()
+        if "gpt" in model_hint:
+            cfg["api_key"] = os.environ.get("OPENAI_API_KEY", "").strip()
+        else:
+            cfg["api_key"] = os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+
     try:
         if mode == "local_ollama":
-            model_name = cfg.get("model_name") or "qwen2.5:7b"
+            model_name = cfg.get("model_name") or os.environ.get("OLLAMA_MODEL_NAME", "qwen2.5:7b")
             url = cfg.get("base_url") or "http://localhost:11434/api/generate"
             payload = json.dumps(
                 {
@@ -993,7 +1139,7 @@ def _call_external_llm_pillar(
 
         elif mode == "online" and cfg.get("api_key"):
             api_key = str(cfg["api_key"]).strip()
-            model_name = cfg.get("model_name") or "gemini-2.5-flash"
+            model_name = cfg.get("model_name") or os.environ.get("LLM_ONLINE_MODEL", "gemini-2.5-flash")
             if "gpt" in model_name.lower():
                 url = "https://api.openai.com/v1/chat/completions"
                 payload = json.dumps(
@@ -1096,8 +1242,19 @@ def analyze_report_pipeline(
     unreadable_pages_count = max(len(unreadable_pages), int(meta.get("unreadable_pages_count", 0) or 0))
 
     meta_readable_flag = meta.get("is_readable", meta.get("document_is_readable", None))
+    pages_doc_readable_flag = (
+        False
+        if (pages_list and all(p.get("document_is_readable") is False for p in pages_list))
+        else None
+    )
+    doc_readability_reason = str(
+        meta.get("document_readability_reason")
+        or (pages_list[0].get("document_readability_reason") if pages_list else "")
+        or "OK"
+    )
     is_document_readable = (
         (meta_readable_flag is not False)
+        and (pages_doc_readable_flag is not False)
         and (len(pages_list) > 0)
         and (readable_pages_count > 0)
     )
@@ -1110,16 +1267,22 @@ def analyze_report_pipeline(
         else 0.0
     )
 
-    # Handle Unreadable / Blank / Scan-without-OCR documents immediately (`INSUFFICIENT_DATA`)
+    # Handle Unreadable / Blank / Scan-without-OCR / Low-coverage multi-page documents immediately (`INSUFFICIENT_DATA`)
     if not is_document_readable:
         combined_weights = compute_combined_weights_18(existing_reports_scores, alpha=0.5)
         ahp_summary = compute_default_ahp_weights_18()
         none_scores_map: Dict[str, Optional[float]] = {fc: None for fc in FIELD_CODES_18}
         dti_ar_result = compute_dti_ar_score(none_scores_map, combined_weights=combined_weights)
-        insufficient_msg = (
-            "Không đủ dữ liệu: Tài liệu trống hoặc là bản scan ảnh/lỗi font chưa trích xuất được văn bản "
-            "(cần OCR hoặc rà soát thủ công)."
-        )
+        if doc_readability_reason == "LOW_READABLE_PAGE_COVERAGE_OCR_REQUIRED":
+            insufficient_msg = (
+                f"Không đủ dữ liệu toàn tài liệu: Chỉ trích xuất được {readable_pages_count}/{len(pages_list)} trang "
+                f"văn bản sạch ({unreadable_pages_count} trang ảnh scan/lỗi font), chưa đủ độ phủ để kết luận DTI (cần OCR)."
+            )
+        else:
+            insufficient_msg = (
+                "Không đủ dữ liệu: Tài liệu trống hoặc là bản scan ảnh/lỗi font/chỉ có chữ ký số chưa trích xuất được văn bản "
+                "(cần OCR hoặc rà soát thủ công)."
+            )
 
         labeled_18_indicators: List[Dict[str, Any]] = []
         for ind in INDICATORS_18:
@@ -1426,6 +1589,8 @@ def analyze_report_pipeline(
                 "detected_entities": ch["detected_entities"],
                 "text_quality": float(ch.get("text_quality", 1.0)),
                 "font_corrupted": bool(ch.get("font_corrupted", False)),
+                "context_label": str(ch.get("context_label", "GENERAL_OPERATIONS")),
+                "is_macro_or_b2b_noise": bool(ch.get("is_macro_or_b2b_noise", False)),
             }
         )
 
@@ -1442,10 +1607,12 @@ def analyze_report_pipeline(
             "analysis_status": analysis_status,
             "is_readable": True,
             "document_is_readable": True,
+            "document_readability_reason": doc_readability_reason,
             "readable_pages_count": readable_pages_count,
             "unreadable_pages_count": unreadable_pages_count,
             "unreadable_page_numbers": unreadable_page_numbers,
             "mode_used": actual_mode_used,
+            "nlp_engine_info": phobert.get_engine_info(),
             "total_pages": len(pages_list),
             "total_chunks": len(annotated_chunks),
             "relevant_chunks_count": len(relevant_chunks),

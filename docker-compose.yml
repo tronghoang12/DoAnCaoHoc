@@ -1,0 +1,23 @@
+services:
+  dti-ai-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_ML_OCR: "0"
+    container_name: ai-bao-cao-chuyen-doi
+    ports:
+      - "8000:8000"
+    environment:
+      - DTI_STORAGE_DIR=/app/data/pdfs
+      - DTI_STORAGE_MODE=dual
+      - PHOBERT_ONNX_PATH=/app/models/phobert_dti_int8
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434/api/generate}
+      - OCR_PAGE_TIMEOUT_SEC=12.0
+    volumes:
+      - ./db:/app/db
+      - ./data:/app/data
+      - ./models:/app/models
+    restart: unless-stopped

@@ -5,6 +5,7 @@ and 4-Category Gazetteer/Regex NER for "AI Báo Cáo Chuyển Đổi".
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -184,6 +185,7 @@ TECH_SYS_GAZETTEER: List[str] = [
     "eKYC",
     "Big Data",
     "PowerBI",
+    "Tableau",
     "BI",
     "Enterprise Data Warehouse",
     "Data Warehouse",
@@ -191,13 +193,23 @@ TECH_SYS_GAZETTEER: List[str] = [
     "Data Lake",
     "Data Governance",
     "Master Data Management",
+    "MISA AMIS",
+    "Fast Accounting",
+    "Bravo ERP",
+    "Odoo",
+    "Microsoft Dynamics",
+    "VNPT-CA",
+    "Viettel-CA",
     "ISO/IEC 27001:2022",
     "ISO/IEC 27001",
     "ISO 27001",
     "PCI DSS",
+    "Zero Trust",
     "Basel III",
+    "Basel II",
     "SOC",
     "E-learning",
+    "LMS",
     "Digital Workplace",
     "myFPT",
     "Mobile App",
@@ -210,6 +222,8 @@ TECH_SYS_GAZETTEER: List[str] = [
     "AIO",
     "robot LGV",
     "Cold Chain",
+    "QR Code",
+    "Customer 360",
 ]
 
 ORG_ROLE_GAZETTEER: List[str] = [
@@ -227,8 +241,11 @@ ORG_ROLE_GAZETTEER: List[str] = [
     "Trung tâm An ninh mạng SOC",
     "Khối Công nghệ thông tin",
     "Ban Công nghệ thông tin",
+    "Phòng Công nghệ thông tin",
+    "Phòng CNTT",
     "Trung tâm Công nghệ thông tin",
     "Khối Công nghệ",
+    "Ban Công nghệ",
     "Khối Quản trị rủi ro",
     "Giám đốc Chuyển đổi số CDO",
     "Giám đốc Chuyển đổi số",
@@ -236,6 +253,8 @@ ORG_ROLE_GAZETTEER: List[str] = [
     "Giám đốc Công nghệ CIO",
     "Giám đốc Công nghệ CTO",
     "Giám đốc Công nghệ",
+    "Chief Digital Officer",
+    "Chief Information Officer",
     "CDO",
     "CIO",
     "CTO",
@@ -272,6 +291,9 @@ PLAN_KW_GAZETTEER: List[str] = [
     "lộ trình",
     "tầm nhìn",
     "mục tiêu",
+    "roadmap",
+    "planned",
+    "will implement",
 ]
 
 METRIC_REGEX_PATTERNS: List[re.Pattern] = [
@@ -438,29 +460,60 @@ def extract_dti_entities(text: str) -> Dict[str, List[str]]:
 # ==============================================================================
 
 _hf_pipeline: Any = None
+_onnx_session: Any = None
 
 RULE_BASED_MODEL_NAME = "Rule-based Keyword + BM25 + Gazetteer NER (Chưa nạp checkpoint PhoBERT)"
 NEURAL_PHOBERT_MODEL_NAME = "vinai/phobert-base-v2"
+DEFAULT_ONNX_MODEL_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "models",
+    "phobert_dti_int8",
+)
+
+
+def _onnx_runtime_available() -> bool:
+    try:
+        import onnxruntime  # type: ignore  # noqa: F401
+        return True
+    except Exception:
+        return False
 
 
 def get_nlp_engine_info(filter_instance: Optional["PhoBERTFilter"] = None) -> Dict[str, Any]:
     """
     Returns truthful metadata about the active NLP relevance filter engine.
-    Never claims `vinai/phobert-base-v2` neural checkpoint is loaded when `_hf_pipeline is None`.
+    Never claims `vinai/phobert-base-v2` neural checkpoint is loaded unless `_hf_pipeline`
+    or a real quantized ONNX `_onnx_session` is loaded from disk.
     """
     active_pipe = filter_instance._hf_pipeline if filter_instance is not None else _hf_pipeline
+    active_onnx = getattr(filter_instance, "_onnx_session", None) if filter_instance is not None else _onnx_session
+    ctx_clf = getattr(filter_instance, "_sklearn_context_model", None) if filter_instance is not None else None
+
     if active_pipe is not None:
         return {
             "model_name": NEURAL_PHOBERT_MODEL_NAME,
             "engine_mode": "neural_transformers",
             "is_neural_phobert_loaded": True,
-            "description": "Mô hình ngôn ngữ PhoBERT đã nạp checkpoint",
+            "onnxruntime_available": _onnx_runtime_available(),
+            "sklearn_context_loaded": ctx_clf is not None,
+            "description": "Mô hình ngôn ngữ PhoBERT (PyTorch/Transformers) đã nạp checkpoint",
+        }
+    if active_onnx is not None:
+        return {
+            "model_name": f"{NEURAL_PHOBERT_MODEL_NAME} (ONNX INT8)",
+            "engine_mode": "neural_phobert_onnx_int8",
+            "is_neural_phobert_loaded": True,
+            "onnxruntime_available": True,
+            "sklearn_context_loaded": ctx_clf is not None,
+            "description": "Mô hình ngôn ngữ PhoBERT đã lượng tử hóa ONNX INT8 cho CPU",
         }
     return {
         "model_name": RULE_BASED_MODEL_NAME,
         "engine_mode": "rule_based_keyword_bm25",
         "is_neural_phobert_loaded": False,
-        "description": "Bộ luật từ khóa chuyên ngành, truy hồi BM25 và từ điển thực thể (Gazetteer/Regex)",
+        "onnxruntime_available": _onnx_runtime_available(),
+        "sklearn_context_loaded": ctx_clf is not None,
+        "description": "Bộ luật từ khóa chuyên ngành, truy hồi BM25, bộ lọc ngữ cảnh & Gazetteer NER",
     }
 
 
@@ -508,6 +561,14 @@ DTI_POSITIVE_TERMS: List[str] = [
     "ngân_sách_đầu_tư",
     "hạ_tầng",
     "mạng_lõi",
+    "báo_cáo_thông_minh",
+    "cơ_sở_dữ_liệu",
+    "digital_transformation",
+    "data_warehouse",
+    "cybersecurity",
+    "cloud_computing",
+    "digital_workplace",
+    "automation",
 ]
 
 ACCOUNTING_NOISE_TERMS: List[str] = [
@@ -589,19 +650,135 @@ BENCHMARK_CORPUS: List[Dict[str, Any]] = [
 ]
 
 
+_MACRO_BOILERPLATE_RE = re.compile(
+    r"(?:kinh tế vĩ mô|tăng trưởng gdp|tổng sản phẩm quốc nội|lạm phát toàn cầu|"
+    r"chính sách tiền tệ của fed|ngân hàng nhà nước điều hành|nghị quyết\s*(?:57|52|749)|"
+    r"chỉ đạo của chính phủ|chuyển đổi số quốc gia|bối cảnh chung của nền kinh tế|"
+    r"xu hướng thế giới|cuộc cách mạng công nghiệp 4\.0 nói chung|toàn ngành ngân hàng nói chung)",
+    flags=re.IGNORECASE,
+)
+
+_VENDOR_B2B_CONTRACT_RE = re.compile(
+    r"(?:ký hợp đồng\s+(?:cung cấp|triển khai|lắp đặt)|trúng thầu|gói thầu|"
+    r"cung cấp giải pháp cho\s+(?:khách hàng|đối tác|sở|bộ|ubnd|viettel|vnpt|evn)|"
+    r"triển khai\s+(?:dự án|hệ thống)\s+cho\s+(?:khách hàng|chủ đầu tư|địa phương|đối tác)|"
+    r"nghiệm thu\s+(?:và\s+)?bàn giao\s+cho\s+(?:khách hàng|chủ đầu tư)|"
+    r"doanh thu\s+(?:từ\s+)?hợp đồng\s+(?:cung cấp|dịch vụ|xây lắp|thiết bị))",
+    flags=re.IGNORECASE,
+)
+
+_INTERNAL_DX_OWNERSHIP_RE = re.compile(
+    r"(?:nội bộ|cho\s+(?:chính\s+)?(?:công ty|ngân hàng|tập đoàn)|của\s+(?:chúng tôi|ngân hàng|công ty|tập đoàn)|"
+    r"toàn\s+(?:hệ thống|tập đoàn|ngân hàng|doanh nghiệp)\s+(?:đã|đang)\s+(?:vận hành|sử dụng|triển khai|áp dụng)|"
+    r"cán bộ nhân viên|cbnv|nhân sự nội bộ|phục vụ\s+\d+\s+nhân viên|môi trường làm việc số|"
+    r"chứng nhận quốc tế|hệ thống quản trị lõi của|khung quản trị dữ liệu của)",
+    flags=re.IGNORECASE,
+)
+
+
+def classify_chunk_context(
+    text: str,
+    entities: Optional[Dict[str, List[str]]] = None,
+) -> Dict[str, Any]:
+    """
+    Classifies whether a chunk represents internal enterprise DX, macro/policy boilerplate,
+    external B2B vendor contract revenue (e.g. IT contractor wins), or accounting/audit noise.
+    """
+    if not text or not text.strip():
+        return {
+            "context_label": "GENERAL_OPERATIONS",
+            "is_macro_or_b2b_noise": False,
+            "macro_score": 0,
+            "vendor_b2b_score": 0,
+            "internal_dx_score": 0,
+            "reason": "empty",
+        }
+
+    ents = entities if entities is not None else extract_dti_entities(text)
+    raw_lower = text.lower()
+    macro_hits = len(_MACRO_BOILERPLATE_RE.findall(text))
+    vendor_hits = len(_VENDOR_B2B_CONTRACT_RE.findall(text))
+    internal_hits = len(_INTERNAL_DX_OWNERSHIP_RE.findall(text))
+    acct_hits = sum(
+        1 for term in ACCOUNTING_NOISE_TERMS if term.replace("_", " ") in raw_lower
+    )
+    tech_cnt = len(ents.get("TECH_SYS", []))
+
+    if acct_hits >= 2 and tech_cnt == 0 and internal_hits == 0:
+        return {
+            "context_label": "ACCOUNTING_AUDIT_NOISE",
+            "is_macro_or_b2b_noise": False,
+            "macro_score": macro_hits,
+            "vendor_b2b_score": vendor_hits,
+            "internal_dx_score": internal_hits,
+            "reason": f"accounting_hits={acct_hits}",
+        }
+
+    if vendor_hits >= 1 and internal_hits == 0:
+        return {
+            "context_label": "VENDOR_B2B_CONTRACT",
+            "is_macro_or_b2b_noise": True,
+            "macro_score": macro_hits,
+            "vendor_b2b_score": vendor_hits,
+            "internal_dx_score": internal_hits,
+            "reason": f"vendor_contract_hits={vendor_hits}, no_internal_dx_ownership",
+        }
+
+    if macro_hits >= 1 and internal_hits == 0 and tech_cnt <= 1:
+        return {
+            "context_label": "MACRO_INDUSTRY_BOILERPLATE",
+            "is_macro_or_b2b_noise": True,
+            "macro_score": macro_hits,
+            "vendor_b2b_score": vendor_hits,
+            "internal_dx_score": internal_hits,
+            "reason": f"macro_hits={macro_hits}, no_internal_dx_ownership",
+        }
+
+    if internal_hits >= 1 or tech_cnt >= 1:
+        return {
+            "context_label": "INTERNAL_DX",
+            "is_macro_or_b2b_noise": False,
+            "macro_score": macro_hits,
+            "vendor_b2b_score": vendor_hits,
+            "internal_dx_score": internal_hits,
+            "reason": f"internal_dx_signals={internal_hits + tech_cnt}",
+        }
+
+    return {
+        "context_label": "GENERAL_OPERATIONS",
+        "is_macro_or_b2b_noise": False,
+        "macro_score": macro_hits,
+        "vendor_b2b_score": vendor_hits,
+        "internal_dx_score": internal_hits,
+        "reason": "neutral_general",
+    }
+
+
 class PhoBERTFilter:
     """
     Binary Relevance Classifier for annual report chunks:
-      - Uses fine-tuned `vinai/phobert-base-v2` neural checkpoint when loaded via `checkpoint_path`
-      - Uses Rule-based Keyword + BM25 + Gazetteer NER classifier when `_hf_pipeline is None`
+      - Uses fine-tuned `vinai/phobert-base-v2` Transformers checkpoint when loaded via `checkpoint_path`
+      - Uses quantized ONNX INT8 session (`onnxruntime`) when `models/phobert_dti_int8/model.onnx` exists
+      - Uses Rule-based Keyword + BM25 + Context Classifier + Gazetteer NER otherwise
       - Truthfully reports active engine mode via `get_nlp_engine_info()`.
     """
 
-    def __init__(self, checkpoint_path: Optional[str] = None, threshold: float = 0.50):
-        global _hf_pipeline
+    def __init__(
+        self,
+        checkpoint_path: Optional[str] = None,
+        threshold: float = 0.50,
+        onnx_path: Optional[str] = None,
+        context_model_path: Optional[str] = None,
+    ):
+        global _hf_pipeline, _onnx_session
         self.threshold = threshold
         self.checkpoint_path = checkpoint_path or os.environ.get("PHOBERT_CHECKPOINT_PATH", "")
+        self.onnx_path = onnx_path or os.environ.get("PHOBERT_ONNX_PATH", "") or DEFAULT_ONNX_MODEL_DIR
+        self.context_model_path = context_model_path or os.environ.get("SKLEARN_CONTEXT_MODEL_PATH", "")
         self._hf_pipeline = None
+        self._onnx_session = None
+        self._onnx_tokenizer = None
+        self._sklearn_context_model = None
 
         if self.checkpoint_path and os.path.isdir(self.checkpoint_path):
             try:
@@ -615,7 +792,39 @@ class PhoBERTFilter:
             except Exception:
                 self._hf_pipeline = None
 
+        # Optional ONNX INT8 model loader (strictly requires real model.onnx + vocab on disk)
+        onnx_file = (
+            self.onnx_path
+            if self.onnx_path.endswith(".onnx") and os.path.isfile(self.onnx_path)
+            else os.path.join(self.onnx_path, "model.onnx")
+        )
+        if self._hf_pipeline is None and os.path.isfile(onnx_file):
+            try:
+                import onnxruntime as ort  # type: ignore
+
+                tok_dir = os.path.dirname(onnx_file)
+                vocab_path = os.path.join(tok_dir, "vocab.json")
+                if os.path.isfile(vocab_path) or os.path.isfile(os.path.join(tok_dir, "tokenizer.json")):
+                    self._onnx_session = ort.InferenceSession(onnx_file, providers=["CPUExecutionProvider"])
+                    if os.path.isfile(vocab_path):
+                        with open(vocab_path, "r", encoding="utf-8") as vf:
+                            self._onnx_tokenizer = json.load(vf)
+            except Exception:
+                self._onnx_session = None
+                self._onnx_tokenizer = None
+
+        # Optional calibrated scikit-learn TF-IDF context classifier (.pkl / .joblib)
+        if self.context_model_path and os.path.isfile(self.context_model_path):
+            try:
+                import pickle
+
+                with open(self.context_model_path, "rb") as mf:
+                    self._sklearn_context_model = pickle.load(mf)
+            except Exception:
+                self._sklearn_context_model = None
+
         _hf_pipeline = self._hf_pipeline
+        _onnx_session = self._onnx_session
 
     @property
     def model_name(self) -> str:
@@ -671,8 +880,48 @@ class PhoBERTFilter:
             except Exception:
                 pass
 
-        # Rule-based DTI domain-feature + Gazetteer NER + negative accounting-feature scoring
         entities = extract_dti_entities(text)
+        ctx = classify_chunk_context(text, entities=entities)
+        if self._sklearn_context_model is not None:
+            try:
+                sk_label = str(self._sklearn_context_model.predict([segmented])[0])
+                ctx["sklearn_context_label"] = sk_label
+                if sk_label in {"MACRO_INDUSTRY_BOILERPLATE", "VENDOR_B2B_CONTRACT", "ACCOUNTING_AUDIT_NOISE"} and ctx["internal_dx_score"] == 0:
+                    ctx["context_label"] = sk_label
+                    ctx["is_macro_or_b2b_noise"] = sk_label in {"MACRO_INDUSTRY_BOILERPLATE", "VENDOR_B2B_CONTRACT"}
+            except Exception:
+                pass
+
+        if self._onnx_session is not None and isinstance(self._onnx_tokenizer, dict):
+            try:
+                import numpy as _np  # type: ignore
+
+                tok_map = self._onnx_tokenizer
+                unk_id = int(tok_map.get("<unk>", 3))
+                bos_id = int(tok_map.get("<s>", 0))
+                eos_id = int(tok_map.get("</s>", 2))
+                tokens = [bos_id] + [int(tok_map.get(w, unk_id)) for w in segmented.split()[:254]] + [eos_id]
+                input_ids = _np.array([tokens], dtype=_np.int64)
+                attn_mask = _np.ones_like(input_ids, dtype=_np.int64)
+                ort_inputs = {"input_ids": input_ids, "attention_mask": attn_mask}
+                logits = self._onnx_session.run(None, ort_inputs)[0][0]
+                exp_l = _np.exp(logits - _np.max(logits))
+                probs = exp_l / _np.sum(exp_l)
+                prob = round(max(0.01, min(0.99, float(probs[1] if len(probs) > 1 else probs[0]))), 4)
+                return {
+                    "is_dti_relevant": 1 if prob >= self.threshold else 0,
+                    "relevance_prob": prob,
+                    "segmented_text": segmented,
+                    "model_name": info["model_name"],
+                    "engine_mode": info["engine_mode"],
+                    "is_neural_phobert_loaded": info["is_neural_phobert_loaded"],
+                    "context_label": ctx["context_label"],
+                    "is_macro_or_b2b_noise": ctx["is_macro_or_b2b_noise"],
+                }
+            except Exception:
+                pass
+
+        # Rule-based DTI domain-feature + Gazetteer NER + context/accounting-noise classifier
         tech_count = len(entities["TECH_SYS"])
         org_count = len(entities["ORG_ROLE"])
         plan_count = len(entities["PLAN_KW"])
@@ -708,10 +957,14 @@ class PhoBERTFilter:
         if has_indicator_tag:
             logit += 1.20
 
-        # Strong penalty for accounting / audit / dividend / shareholder notes
+        # Strong penalty for accounting / audit / dividend / macro / external B2B contractor notes
         logit -= 1.55 * neg_hits
         if neg_hits >= 2 and tech_count == 0:
             logit -= 2.50
+        if ctx["context_label"] == "MACRO_INDUSTRY_BOILERPLATE":
+            logit -= 2.20
+        elif ctx["context_label"] == "VENDOR_B2B_CONTRACT":
+            logit -= 1.35
 
         prob = 1.0 / (1.0 + math.exp(-max(-8.0, min(8.0, logit))))
         prob = round(max(0.01, min(0.99, prob)), 4)
@@ -724,6 +977,8 @@ class PhoBERTFilter:
             "model_name": info["model_name"],
             "engine_mode": info["engine_mode"],
             "is_neural_phobert_loaded": info["is_neural_phobert_loaded"],
+            "context_label": ctx["context_label"],
+            "is_macro_or_b2b_noise": ctx["is_macro_or_b2b_noise"],
         }
 
     def predict_proba(self, text: str) -> float:
@@ -738,7 +993,7 @@ class PhoBERTFilter:
     def filter_chunks(self, chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
         Annotates every chunk in `chunks` with `phobert_prob`, `is_dti_relevant`,
-        `segmented_text`, and `detected_entities`. Returns the annotated list.
+        `segmented_text`, `context_label`, `is_macro_or_b2b_noise`, and `detected_entities`.
         """
         annotated: List[Dict[str, Any]] = []
         for ch in chunks:
@@ -753,6 +1008,8 @@ class PhoBERTFilter:
             enriched["detected_entities"] = ents
             enriched["nlp_model_name"] = pred["model_name"]
             enriched["nlp_engine_mode"] = pred["engine_mode"]
+            enriched["context_label"] = pred.get("context_label", "GENERAL_OPERATIONS")
+            enriched["is_macro_or_b2b_noise"] = bool(pred.get("is_macro_or_b2b_noise", False))
             annotated.append(enriched)
         return annotated
 

@@ -10,6 +10,7 @@ and preserves `0.0` vs `None` (`NULL`) without fallback constants.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -22,6 +23,15 @@ def _resolve_base_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
+
+
+def _resolve_storage_dir(db_path: Optional[str] = None) -> Optional[str]:
+    env_dir = os.environ.get("DTI_STORAGE_DIR", "").strip()
+    if env_dir:
+        return env_dir
+    if db_path:
+        return str(Path(db_path).resolve().parent / "source_files")
+    return None
 
 
 BASE_DIR = _resolve_base_dir()
@@ -208,6 +218,47 @@ def init_db(db_path: Optional[str] = None) -> None:
 
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS report_source_files (
+                    report_id TEXT PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    file_size INTEGER DEFAULT 0,
+                    file_bytes BLOB NOT NULL,
+                    sha256 TEXT,
+                    storage_path TEXT,
+                    uploaded_at TEXT NOT NULL
+                )
+                """
+            )
+            src_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(report_source_files)").fetchall()
+            }
+            if "sha256" not in src_cols:
+                conn.execute("ALTER TABLE report_source_files ADD COLUMN sha256 TEXT")
+            if "storage_path" not in src_cols:
+                conn.execute("ALTER TABLE report_source_files ADD COLUMN storage_path TEXT")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS batch_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    total_files INTEGER DEFAULT 0,
+                    completed_files INTEGER DEFAULT 0,
+                    failed_files INTEGER DEFAULT 0,
+                    mode TEXT DEFAULT 'local_builtin',
+                    industry_id TEXT DEFAULT 'CN',
+                    results_json TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+
+            conn.execute(
+                """
                 CREATE TRIGGER IF NOT EXISTS trg_delete_report_cascade
                 AFTER DELETE ON reports
                 BEGIN
@@ -216,6 +267,142 @@ def init_db(db_path: Optional[str] = None) -> None:
                 END;
                 """
             )
+
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_delete_report_files_cascade
+                AFTER DELETE ON reports
+                BEGIN
+                    DELETE FROM report_source_files WHERE report_id = OLD.report_id;
+                END;
+                """
+            )
+    finally:
+        conn.close()
+
+
+def save_report_source_file(
+    report_id: str,
+    file_bytes: bytes,
+    filename: str,
+    media_type: str = "application/pdf",
+    db_path: Optional[str] = None,
+) -> None:
+    """Persists original uploaded report bytes to content-addressed storage & SQLite."""
+    if not file_bytes:
+        return
+    from backend.storage import store_document_bytes
+
+    init_db(db_path)
+    raw = bytes(file_bytes)
+    clean_name = Path(str(filename or f"{report_id}.pdf")).name or f"{report_id}.pdf"
+    clean_type = str(media_type or "application/pdf")
+    uploaded_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stored_meta = store_document_bytes(raw, filename=clean_name, storage_dir=_resolve_storage_dir(db_path))
+    db_blob = b"" if os.environ.get("DTI_STORAGE_MODE", "dual").strip().lower() == "filesystem_only" else raw
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO report_source_files (
+                    report_id, filename, media_type, file_size, file_bytes, sha256, storage_path, uploaded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(report_id) DO UPDATE SET
+                    filename = excluded.filename,
+                    media_type = excluded.media_type,
+                    file_size = excluded.file_size,
+                    file_bytes = excluded.file_bytes,
+                    sha256 = excluded.sha256,
+                    storage_path = excluded.storage_path,
+                    uploaded_at = excluded.uploaded_at
+                """,
+                (
+                    report_id,
+                    clean_name,
+                    clean_type,
+                    len(raw),
+                    sqlite3.Binary(db_blob),
+                    stored_meta["sha256"],
+                    stored_meta["rel_path"],
+                    uploaded_at,
+                ),
+            )
+    finally:
+        conn.close()
+
+
+def delete_report_source_file(report_id: str, db_path: Optional[str] = None) -> None:
+    """Removes stored source file for a report (e.g. when replaced by raw pasted text)."""
+    init_db(db_path)
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute("DELETE FROM report_source_files WHERE report_id = ?", (report_id,))
+    finally:
+        conn.close()
+
+
+def get_report_source_file(
+    report_id: str,
+    db_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Returns stored original uploaded file dictionary including binary `file_bytes`, or None."""
+    from backend.storage import read_document_bytes
+
+    init_db(db_path)
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT report_id, filename, media_type, file_size, file_bytes, sha256, storage_path, uploaded_at
+            FROM report_source_files
+            WHERE report_id = ?
+            """,
+            (report_id,),
+        ).fetchone()
+        if not row:
+            return None
+        disk_bytes = read_document_bytes(
+            rel_path=str(row["storage_path"] or ""),
+            expected_sha256=str(row["sha256"] or ""),
+            storage_dir=_resolve_storage_dir(db_path),
+        )
+        blob_bytes = bytes(row["file_bytes"]) if row["file_bytes"] else b""
+        resolved_bytes = disk_bytes if disk_bytes else blob_bytes
+        if not resolved_bytes:
+            return None
+        return {
+            "report_id": row["report_id"],
+            "filename": row["filename"],
+            "media_type": row["media_type"],
+            "file_size": int(row["file_size"] or len(resolved_bytes)),
+            "file_bytes": resolved_bytes,
+            "sha256": row["sha256"],
+            "storage_path": row["storage_path"],
+            "uploaded_at": row["uploaded_at"],
+        }
+    finally:
+        conn.close()
+
+
+def _get_source_file_meta_map(db_path: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    """Returns lightweight source-file metadata per report_id without loading BLOB bytes."""
+    init_db(db_path)
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT report_id, filename, media_type, file_size, uploaded_at FROM report_source_files"
+        ).fetchall()
+        return {
+            str(r["report_id"]): {
+                "filename": r["filename"],
+                "media_type": r["media_type"],
+                "file_size": int(r["file_size"] or 0),
+                "uploaded_at": r["uploaded_at"],
+            }
+            for r in rows
+        }
     finally:
         conn.close()
 
@@ -429,6 +616,10 @@ def save_analyzed_report(
     reviewer_name: Optional[str] = None,
     reviewed_at: Optional[str] = None,
     expert_review_status: Optional[str] = None,
+    source_file_bytes: Optional[bytes] = None,
+    source_filename: Optional[str] = None,
+    source_media_type: Optional[str] = None,
+    clear_source_file: bool = False,
 ) -> Dict[str, Any]:
     """
     Saves an analyzed report result dictionary, extracted pages, and optional independent expert
@@ -655,9 +846,83 @@ def save_analyzed_report(
     result_dict["updated_at"] = updated_at
     meta["analysis_status"] = analysis_status
 
+    has_new_source_bytes = bool(source_file_bytes)
+    clean_source_name = (
+        Path(str(source_filename or f"{report_id}.pdf")).name if has_new_source_bytes else None
+    )
+    clean_source_type = (
+        str(source_media_type or "application/pdf") if has_new_source_bytes else None
+    )
+
     conn = get_connection(db_path)
     try:
         with conn:
+            if has_new_source_bytes:
+                assert source_file_bytes is not None
+                from backend.storage import store_document_bytes
+
+                raw_source = bytes(source_file_bytes)
+                stored_meta = store_document_bytes(
+                    raw_source,
+                    filename=str(clean_source_name or f"{report_id}.pdf"),
+                    storage_dir=_resolve_storage_dir(db_path),
+                )
+                db_blob = (
+                    b""
+                    if os.environ.get("DTI_STORAGE_MODE", "dual").strip().lower() == "filesystem_only"
+                    else raw_source
+                )
+                meta["source_filename"] = clean_source_name
+                meta["source_media_type"] = clean_source_type
+                meta["source_sha256"] = stored_meta["sha256"]
+                meta["source_storage_path"] = stored_meta["rel_path"]
+                meta["has_original_file"] = True
+                meta["has_original_pdf"] = (
+                    clean_source_type == "application/pdf"
+                    or raw_source[:1024].find(b"%PDF") != -1
+                )
+                conn.execute(
+                    """
+                    INSERT INTO report_source_files (
+                        report_id, filename, media_type, file_size, file_bytes, sha256, storage_path, uploaded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(report_id) DO UPDATE SET
+                        filename = excluded.filename,
+                        media_type = excluded.media_type,
+                        file_size = excluded.file_size,
+                        file_bytes = excluded.file_bytes,
+                        sha256 = excluded.sha256,
+                        storage_path = excluded.storage_path,
+                        uploaded_at = excluded.uploaded_at
+                    """,
+                    (
+                        report_id,
+                        clean_source_name,
+                        clean_source_type,
+                        len(raw_source),
+                        sqlite3.Binary(db_blob),
+                        stored_meta["sha256"],
+                        stored_meta["rel_path"],
+                        updated_at,
+                    ),
+                )
+            elif clear_source_file:
+                meta["source_filename"] = None
+                meta["source_media_type"] = None
+                meta["has_original_file"] = False
+                meta["has_original_pdf"] = False
+                conn.execute("DELETE FROM report_source_files WHERE report_id = ?", (report_id,))
+            else:
+                prev_src = conn.execute(
+                    "SELECT filename, media_type FROM report_source_files WHERE report_id = ?",
+                    (report_id,),
+                ).fetchone()
+                if prev_src:
+                    meta["source_filename"] = prev_src["filename"]
+                    meta["source_media_type"] = prev_src["media_type"]
+                    meta["has_original_file"] = True
+                    meta["has_original_pdf"] = str(prev_src["media_type"] or "") == "application/pdf"
+
             conn.execute(
                 """
                 INSERT INTO reports (
@@ -849,6 +1114,8 @@ def get_all_reports_summary(db_path: Optional[str] = None) -> List[Dict[str, Any
     init_db(db_path)
     from backend.dti_schema import INDUSTRIES
 
+    src_meta_map = _get_source_file_meta_map(db_path)
+
     conn = get_connection(db_path)
     try:
         rows = conn.execute(
@@ -921,6 +1188,16 @@ def get_all_reports_summary(db_path: Optional[str] = None) -> List[Dict[str, Any
                     "total_pages": int(meta.get("total_pages", 0)),
                     "total_chunks": int(meta.get("total_chunks", 0)),
                     "relevant_chunks_count": int(meta.get("relevant_chunks_count", 0)),
+                    "source_filename": (
+                        src_meta_map[row["report_id"]]["filename"]
+                        if row["report_id"] in src_meta_map
+                        else meta.get("source_filename")
+                    ),
+                    "has_original_file": row["report_id"] in src_meta_map,
+                    "has_original_pdf": (
+                        row["report_id"] in src_meta_map
+                        and str(src_meta_map[row["report_id"]].get("media_type") or "") == "application/pdf"
+                    ),
                     "updated_at": row["updated_at"],
                 }
             )
@@ -971,6 +1248,11 @@ def get_report_detail(
             (report_id,),
         ).fetchall()
         review_history = [dict(h) for h in hist_rows]
+
+        src_row = conn.execute(
+            "SELECT filename, media_type, file_size, uploaded_at FROM report_source_files WHERE report_id = ?",
+            (report_id,),
+        ).fetchone()
     finally:
         conn.close()
 
@@ -986,6 +1268,15 @@ def get_report_detail(
     meta.setdefault("industry_id", row["industry_id"])
     meta.setdefault("industry_name", INDUSTRIES.get(row["industry_id"], row["industry_id"]))
     meta.setdefault("fiscal_year", row["fiscal_year"])
+    if src_row:
+        meta["source_filename"] = src_row["filename"]
+        meta["source_media_type"] = src_row["media_type"]
+        meta["source_file_size"] = int(src_row["file_size"] or 0)
+        meta["has_original_file"] = True
+        meta["has_original_pdf"] = str(src_row["media_type"] or "") == "application/pdf"
+    else:
+        meta.setdefault("has_original_file", False)
+        meta.setdefault("has_original_pdf", False)
 
     a_status = str(
         row["analysis_status"]
@@ -1266,7 +1557,9 @@ def get_validation_metrics_from_db(
         compute_cronbach_alpha,
         compute_default_ahp_weights_18,
         compute_dti_ar_score,
+        compute_inter_annotator_agreement,
         compute_item_total_correlations,
+        compute_reliability_calibration_bins,
         compute_spearman_rho,
     )
     from backend.dti_schema import PILLARS, FIELD_CODES_18
@@ -1320,6 +1613,15 @@ def get_validation_metrics_from_db(
     conn = get_connection(db_path)
     try:
         all_ind_rows = conn.execute("SELECT * FROM indicator_scores").fetchall()
+        if report_id:
+            all_hist_rows = conn.execute(
+                "SELECT report_id, field_code, expert_score, expert_review_status, reviewer_name FROM indicator_review_history WHERE report_id = ? ORDER BY history_id ASC",
+                (report_id,),
+            ).fetchall()
+        else:
+            all_hist_rows = conn.execute(
+                "SELECT report_id, field_code, expert_score, expert_review_status, reviewer_name FROM indicator_review_history ORDER BY history_id ASC"
+            ).fetchall()
     finally:
         conn.close()
 
@@ -1331,6 +1633,7 @@ def get_validation_metrics_from_db(
     scale_ai_matrix: List[List[float]] = []
     flat_ai_reviewed: List[int] = []
     flat_exp_reviewed: List[int] = []
+    calibration_records: List[Dict[str, Any]] = []
     paired_report_dti_ai: List[float] = []
     paired_report_dti_exp: List[float] = []
     faithfulness_rates: List[float] = []
@@ -1364,10 +1667,12 @@ def get_validation_metrics_from_db(
                 s_ai = _opt_int(db_ind.get("ai_score", db_ind.get("score_suggested")))
                 s_exp = _opt_int(db_ind.get("expert_score"))
                 rev_status = str(db_ind.get("expert_review_status") or "PENDING").upper()
+                f_rel = _opt_float(db_ind.get("field_reliability_score", item.get("field_reliability_score")))
             else:
                 s_ai = _opt_int(item.get("ai_score", item.get("score_suggested")))
                 s_exp = _opt_int(item.get("expert_score"))
                 rev_status = str(item.get("expert_review_status") or "PENDING").upper()
+                f_rel = _opt_float(item.get("field_reliability_score"))
 
             if a_status == "INSUFFICIENT_DATA":
                 s_ai = None
@@ -1386,6 +1691,10 @@ def get_validation_metrics_from_db(
                 flat_ai_reviewed.append(s_ai)
                 flat_exp_reviewed.append(s_exp)
                 rep_exp_map[fc] = s_exp
+                if f_rel is not None:
+                    calibration_records.append(
+                        {"confidence": f_rel, "is_correct": (s_ai == s_exp)}
+                    )
 
         if a_status != "INSUFFICIENT_DATA" and len(rep_ai_map) == 18:
             scale_ai_matrix.append([float(rep_ai_map[fc]) for fc in FIELD_ORDER_18])
@@ -1579,6 +1888,35 @@ def get_validation_metrics_from_db(
         bool(v) for k, v in meets_thresholds.items() if k != "all_passed"
     )
 
+    # Compute Reliability Calibration Bins (ECE / Brier) & Blind Multi-Reviewer IAA
+    calibration_summary = compute_reliability_calibration_bins(calibration_records, num_bins=5)
+
+    reviews_by_field: Dict[Tuple[str, str], Dict[str, int]] = {}
+    reviewer_names_set = set()
+    for hr in all_hist_rows:
+        h_status = str(hr["expert_review_status"] or "").upper()
+        h_exp = _opt_int(hr["expert_score"])
+        h_rev = str(hr["reviewer_name"] or "").strip()
+        if h_exp is None or not h_rev or h_status not in VALID_EXPERT_REVIEWED_STATUSES:
+            continue
+        reviewer_names_set.add(h_rev)
+        key = (str(hr["report_id"]), str(hr["field_code"]).upper())
+        reviews_by_field.setdefault(key, {})[h_rev] = h_exp
+
+    iaa_pairs: List[Dict[str, Any]] = []
+    for key, rev_map in reviews_by_field.items():
+        if len(rev_map) >= 2:
+            sorted_revs = sorted(rev_map.keys())
+            for i in range(len(sorted_revs)):
+                for j in range(i + 1, len(sorted_revs)):
+                    iaa_pairs.append(
+                        {
+                            "reviewer_a": rev_map[sorted_revs[i]],
+                            "reviewer_b": rev_map[sorted_revs[j]],
+                        }
+                    )
+    inter_annotator_agreement = compute_inter_annotator_agreement(iaa_pairs)
+
     return {
         "cronbach_alpha": cronbach_alpha_val,
         "alpha_status": alpha_status,
@@ -1602,6 +1940,12 @@ def get_validation_metrics_from_db(
         "faithfulness_score_avg": faithfulness_score_avg,
         "faithfulness_score": faithfulness_score_avg,
         "reliability_rate_avg": reliability_rate_avg,
+        "calibration_summary": calibration_summary,
+        "inter_annotator_agreement": inter_annotator_agreement,
+        "reviewers_summary": {
+            "distinct_reviewers_count": len(reviewer_names_set),
+            "reviewer_names": sorted(reviewer_names_set),
+        },
         "report_count": len(rows),
         "meets_thesis_thresholds": meets_thresholds,
         "per_report_comparison": per_report_comparison,
@@ -1621,3 +1965,227 @@ def get_system_validation_dashboard(
         report_id=report_id,
         auto_seed_default=(db_path is None and report_id is None),
     )
+
+
+def create_batch_job(
+    job_id: str,
+    total_files: int,
+    mode: str = "local_builtin",
+    industry_id: str = "CN",
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Creates a persisted batch analysis job row in SQLite."""
+    init_db(db_path)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO batch_jobs (
+                    job_id, status, total_files, completed_files, failed_files,
+                    mode, industry_id, results_json, error_message, created_at, updated_at
+                ) VALUES (?, ?, ?, 0, 0, ?, ?, ?, '', ?, ?)
+                """,
+                (job_id, "PROCESSING", int(total_files), mode, industry_id, "[]", now_iso, now_iso),
+            )
+    finally:
+        conn.close()
+    return get_batch_job(job_id, db_path=db_path) or {"job_id": job_id, "status": "PROCESSING"}
+
+
+def update_batch_job(
+    job_id: str,
+    status: str,
+    completed_files: int,
+    failed_files: int,
+    results: List[Dict[str, Any]],
+    error_message: str = "",
+    db_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    init_db(db_path)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                UPDATE batch_jobs
+                SET status = ?, completed_files = ?, failed_files = ?,
+                    results_json = ?, error_message = ?, updated_at = ?
+                WHERE job_id = ?
+                """,
+                (
+                    status,
+                    int(completed_files),
+                    int(failed_files),
+                    json.dumps(results, ensure_ascii=False),
+                    error_message,
+                    now_iso,
+                    job_id,
+                ),
+            )
+    finally:
+        conn.close()
+    return get_batch_job(job_id, db_path=db_path)
+
+
+def get_batch_job(job_id: str, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    init_db(db_path)
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            "SELECT * FROM batch_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "job_id": row["job_id"],
+            "status": row["status"],
+            "total_files": int(row["total_files"] or 0),
+            "completed_files": int(row["completed_files"] or 0),
+            "failed_files": int(row["failed_files"] or 0),
+            "mode": row["mode"],
+            "industry_id": row["industry_id"],
+            "results": json.loads(row["results_json"]) if row["results_json"] else [],
+            "error_message": row["error_message"] or "",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+    finally:
+        conn.close()
+
+
+def _extract_pillar_score_3(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    if isinstance(val, dict):
+        s3 = val.get("score_0_3", val.get("score_3"))
+        if s3 is not None:
+            return _opt_float(s3, 2)
+        s100 = val.get("score_100", val.get("score_0_100"))
+        if s100 is not None:
+            return round(float(s100) * 3.0 / 100.0, 2)
+        return None
+    f_val = _opt_float(val)
+    if f_val is None:
+        return None
+    return round(f_val * 3.0 / 100.0, 2) if f_val > 3.0 else round(f_val, 2)
+
+
+def get_company_timeline(
+    ticker: str,
+    db_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Aggregates longitudinal (2022–2025+) DTI_AR and 6-pillar progression for a company
+    by ticker, computing year-over-year (YoY) deltas and sudden jump/drop anomalies.
+    """
+    init_db(db_path)
+    clean_ticker = str(ticker or "").strip().upper()
+    if not clean_ticker:
+        return None
+
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT report_id, ticker, company_name, industry_id, fiscal_year,
+                   analysis_status, dti_ar_score, reliability_rate, faithfulness_rate,
+                   report_json, updated_at
+            FROM reports
+            WHERE UPPER(ticker) = ?
+            ORDER BY fiscal_year ASC, updated_at ASC
+            """,
+            (clean_ticker,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        return None
+
+    timeline_points: List[Dict[str, Any]] = []
+    anomalies: List[Dict[str, Any]] = []
+    prev_point: Optional[Dict[str, Any]] = None
+
+    for row in rows:
+        r_json = json.loads(row["report_json"]) if row["report_json"] else {}
+        overall = r_json.get("overall_evaluation", {})
+        pillar_scores = dict(overall.get("pillar_scores") or (r_json.get("dti_ar_result") or {}).get("pillar_scores") or {})
+        dti_score = _opt_float(
+            overall.get("dti_ar_score_100", row["dti_ar_score"]), 2
+        )
+        fy = int(row["fiscal_year"] or 2024)
+        a_status = str(row["analysis_status"] or "COMPLETED").upper()
+
+        delta_dti: Optional[float] = None
+        yoy_pillars: Dict[str, Optional[float]] = {}
+        if prev_point is not None:
+            if dti_score is not None and prev_point.get("dti_ar_score") is not None:
+                delta_dti = round(dti_score - float(prev_point["dti_ar_score"]), 2)
+                if abs(delta_dti) >= 25.0:
+                    anomalies.append(
+                        {
+                            "from_year": prev_point["fiscal_year"],
+                            "to_year": fy,
+                            "scope": "DTI_AR",
+                            "delta": delta_dti,
+                            "severity": "HIGH" if abs(delta_dti) >= 35.0 else "MEDIUM",
+                            "message": f"Biến động DTI_AR đột biến ({delta_dti:+.2f} điểm) giữa {prev_point['fiscal_year']} và {fy}.",
+                        }
+                    )
+            prev_pillars = prev_point.get("pillar_scores") or {}
+            for p_code, cur_raw in pillar_scores.items():
+                cur_p_val = _extract_pillar_score_3(cur_raw)
+                prev_p_val = _extract_pillar_score_3(prev_pillars.get(p_code))
+                if cur_p_val is not None and prev_p_val is not None:
+                    diff_p = round(cur_p_val - prev_p_val, 2)
+                    yoy_pillars[p_code] = diff_p
+                    if diff_p <= -0.80 or diff_p >= 1.20:
+                        anomalies.append(
+                            {
+                                "from_year": prev_point["fiscal_year"],
+                                "to_year": fy,
+                                "scope": f"Pillar:{p_code}",
+                                "delta": diff_p,
+                                "severity": "MEDIUM",
+                                "message": f"Trụ cột {p_code} thay đổi {diff_p:+.2f}/3.0 điểm từ {prev_point['fiscal_year']} sang {fy}.",
+                            }
+                        )
+                else:
+                    yoy_pillars[p_code] = None
+
+        pt = {
+            "report_id": row["report_id"],
+            "fiscal_year": fy,
+            "analysis_status": a_status,
+            "dti_ar_score": dti_score,
+            "delta_dti_yoy": delta_dti,
+            "maturity_level": overall.get("maturity_level", ""),
+            "reliability_rate": _opt_float(row["reliability_rate"], 2),
+            "faithfulness_rate": _opt_float(row["faithfulness_rate"], 2),
+            "pillar_scores": pillar_scores,
+            "yoy_pillar_deltas": yoy_pillars,
+            "updated_at": row["updated_at"],
+        }
+        timeline_points.append(pt)
+        prev_point = pt
+
+    scored_pts = [p for p in timeline_points if p["dti_ar_score"] is not None]
+    net_change = (
+        round(float(scored_pts[-1]["dti_ar_score"]) - float(scored_pts[0]["dti_ar_score"]), 2)
+        if len(scored_pts) >= 2
+        else None
+    )
+
+    return {
+        "ticker": clean_ticker,
+        "company_name": rows[-1]["company_name"],
+        "industry_id": rows[-1]["industry_id"],
+        "years_count": len(timeline_points),
+        "years_covered": [p["fiscal_year"] for p in timeline_points],
+        "net_dti_change": net_change,
+        "timeline": timeline_points,
+        "anomalies": anomalies,
+    }

@@ -1436,6 +1436,523 @@ def test_advisor_08_09_package_includes_tests_and_preserves_expert_history():
         assert len(full_hist) >= 2
 
 
+def test_13_download_original_uploaded_pdf_end_to_end():
+    """
+    Verifies that clicking 'Tải PDF Báo cáo' downloads the EXACT original uploaded annual report
+    PDF (both Python backend and Standalone HTML), never silently falling back to VCB_2024 sample.
+    """
+    import hashlib
+    import os
+    import shutil
+    import sqlite3
+    import subprocess
+    import tempfile
+    import pymupdf
+    from fastapi.testclient import TestClient
+    import app as app_module
+    from backend import database, pdf_processor
+
+    def _make_unique_pdf(title_line: str, body_line: str) -> bytes:
+        font_path = next(
+            (p for p in ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/segoeui.ttf") if os.path.exists(p)),
+            None,
+        )
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        txt = f"{title_line}\n{body_line}"
+        if font_path:
+            page.insert_font(fontname="F0", fontfile=font_path)
+            page.insert_textbox(pymupdf.Rect(40, 40, 550, 780), txt, fontsize=11, fontname="F0")
+        else:
+            page.insert_textbox(pymupdf.Rect(40, 40, 550, 780), txt, fontsize=11)
+        out_bytes = doc.tobytes(deflate=True)
+        doc.close()
+        return out_bytes
+
+    abc_pdf = _make_unique_pdf(
+        "BÁO CÁO THƯỜNG NIÊN CÔNG TY ABC 2025 - MÃ ĐỊNH DANH UNIQUE_ABC_9981",
+        "Công ty ABC đã triển khai hệ thống ERP SAP S/4HANA và đạt 85% quy trình số năm 2025.",
+    )
+    abc_sha = hashlib.sha256(abc_pdf).hexdigest()
+    fpt_override_pdf = _make_unique_pdf(
+        "BÁO CÁO THƯỜNG NIÊN THỰC TẾ FPT TEST OVERRIDE 2024 - UNIQUE_FPT_OVERRIDE_7742",
+        "Công ty Cổ phần FPT mở rộng nền tảng Cloud và AI phục vụ 5 triệu khách hàng.",
+    )
+
+    with TestClient(app_module.app) as client:
+        cleanup_ids = ["ABC_2025", "TXT_ONLY_2025"]
+        fpt_was_overridden = False
+        try:
+            # 1. Unknown report ID returns 404 (never silent VCB_2024 fallback)
+            r_missing1 = client.get("/api/reports/UNKNOWN_NOT_FOUND_999/pdf")
+            assert r_missing1.status_code == 404
+            r_missing2 = client.get("/api/sample-reports/UNKNOWN_NOT_FOUND_999/pdf")
+            assert r_missing2.status_code == 404
+
+            # 2. Upload real PDF with Vietnamese filename and download via both routes
+            r_up = client.post(
+                "/api/analyze-upload",
+                data={
+                    "ticker": "ABC",
+                    "company_name": "Công ty Cổ phần ABC Test",
+                    "industry_id": "CN",
+                    "fiscal_year": "2025",
+                },
+                files={
+                    "file": (
+                        "Báo cáo thường niên ABC 2025.pdf",
+                        abc_pdf,
+                        "application/pdf",
+                    )
+                },
+            )
+            assert r_up.status_code == 200
+            up_json = r_up.json()
+            assert up_json["report_metadata"]["has_original_pdf"] is True
+            assert up_json["report_metadata"]["source_filename"] == "Báo cáo thường niên ABC 2025.pdf"
+
+            for dl_url in ("/api/reports/ABC_2025/pdf", "/api/sample-reports/ABC_2025/pdf"):
+                r_dl = client.get(dl_url)
+                assert r_dl.status_code == 200
+                assert r_dl.headers.get("content-type", "").startswith("application/pdf")
+                assert "filename*=UTF-8''" in r_dl.headers.get("content-disposition", "")
+                assert hashlib.sha256(r_dl.content).hexdigest() == abc_sha
+                assert r_dl.content == abc_pdf
+
+            # 3. Re-analyze preserves original uploaded PDF bytes
+            r_re = client.post("/api/reports/ABC_2025/reanalyze")
+            assert r_re.status_code == 200
+            r_dl_after_re = client.get("/api/reports/ABC_2025/pdf")
+            assert r_dl_after_re.status_code == 200
+            assert r_dl_after_re.content == abc_pdf
+
+            # 4. Upload pasted text only -> generates PDF of THAT text (NOT VCB_2024)
+            r_txt = client.post(
+                "/api/analyze-upload",
+                data={
+                    "ticker": "TXT_ONLY",
+                    "company_name": "Doanh nghiệp Văn bản Dán",
+                    "industry_id": "SX",
+                    "fiscal_year": "2025",
+                    "raw_text": "UNIQUE_PASTE_TEXT_4412 Doanh nghiệp đã triển khai hệ thống ERP nội bộ.",
+                },
+            )
+            assert r_txt.status_code == 200
+            r_txt_pdf = client.get("/api/reports/TXT_ONLY_2025/pdf")
+            assert r_txt_pdf.status_code == 200
+            assert r_txt_pdf.content.startswith(b"%PDF")
+            extracted_txt_pages = pdf_processor.extract_pages_from_pdf(r_txt_pdf.content, filename="TXT_ONLY_2025.pdf")
+            joined_txt = " ".join(p.get("clean_text", "") for p in extracted_txt_pages)
+            assert "UNIQUE_PASTE_TEXT_4412" in joined_txt
+            assert "VCB" not in joined_txt
+
+            # 5. Uploading a real PDF whose report_id matches built-in sample (FPT_2024) returns uploaded PDF, not sample
+            r_fpt = client.post(
+                "/api/analyze-upload",
+                data={
+                    "ticker": "FPT",
+                    "company_name": "Công ty Cổ phần FPT Thực Tế",
+                    "industry_id": "CN",
+                    "fiscal_year": "2024",
+                },
+                files={"file": ("FPT_ThucTe_2024.pdf", fpt_override_pdf, "application/pdf")},
+            )
+            assert r_fpt.status_code == 200
+            fpt_was_overridden = True
+            r_fpt_dl = client.get("/api/reports/FPT_2024/pdf")
+            assert r_fpt_dl.status_code == 200
+            assert r_fpt_dl.content == fpt_override_pdf
+        finally:
+            db_path = database._get_db_path()
+            if db_path.exists():
+                with sqlite3.connect(str(db_path)) as conn:
+                    for cid in cleanup_ids:
+                        conn.execute("DELETE FROM reports WHERE report_id = ?", (cid,))
+                    if fpt_was_overridden:
+                        conn.execute("DELETE FROM reports WHERE report_id = ?", ("FPT_2024",))
+                    conn.commit()
+            if fpt_was_overridden:
+                # Re-seed clean FPT_2024 sample cleanly
+                database.seed_default_sample_reports(force=True)
+
+    # 6. Verify frontend app.js routes PDF button through /api/reports/{id}/pdf
+    from pathlib import Path
+
+    project_root = Path(__file__).resolve().parent.parent
+    app_js = (project_root / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert "/api/reports/${encodeURIComponent(rid)}/pdf" in app_js
+
+    # 7. Verify Standalone HTML offline PDF upload + original binary PDF download via Node.js
+    standalone_path = project_root / "dist" / "AI_Bao_Cao_Chuyen_Doi_Standalone.html"
+    assert standalone_path.exists()
+    node_exe = shutil.which("node")
+    if node_exe:
+        html_raw = standalone_path.read_text(encoding="utf-8")
+        i1 = html_raw.find("window.__STANDALONE_DATA__ = ")
+        i2 = html_raw.find("\n/**\n * Frontend Application Logic")
+        assert i1 != -1 and i2 != -1
+        standalone_engine_slice = html_raw[i1:i2].replace(
+            "window.__STANDALONE_DATA__", "global.window.__STANDALONE_DATA__"
+        )
+        js_harness = (
+            "const fs = require('fs');\n"
+            "global.window = {\n"
+            "  location: { protocol: 'file:', href: 'file:///app.html' },\n"
+            "  open: () => null,\n"
+            "  addEventListener: () => {},\n"
+            "  fetch: async () => { throw new Error('network disabled'); },\n"
+            "};\n"
+            "global.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };\n"
+            + standalone_engine_slice
+            + r"""
+(async () => {
+  const pdfBytes = fs.readFileSync(process.argv[2]);
+  const fd = new FormData();
+  fd.append('ticker', 'NODEPDF');
+  fd.append('company_name', 'Công ty Node PDF Test');
+  fd.append('industry_id', 'CN');
+  fd.append('fiscal_year', '2025');
+  fd.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'BCTN_ABC_Original_2025.pdf');
+  const upResp = await global.window.fetch('/api/analyze-upload', { method: 'POST', body: fd });
+  if (upResp.status !== 200) throw new Error('Upload status ' + upResp.status);
+
+  const dlResp = await global.window.fetch('/api/reports/NODEPDF_2025/pdf');
+  if (dlResp.status !== 200) throw new Error('Download status ' + dlResp.status);
+  const dlBuf = Buffer.from(await dlResp.arrayBuffer());
+  if (Buffer.compare(dlBuf, pdfBytes) !== 0) {
+    throw new Error('Standalone downloaded PDF differs from original uploaded bytes!');
+  }
+  const disp = dlResp.headers.get('content-disposition') || '';
+  if (!disp.includes('BCTN_ABC_Original_2025.pdf')) {
+    throw new Error('Unexpected content-disposition: ' + disp);
+  }
+
+  // Pasted text fallback returns valid PDF with pasted text (not VCB_2024 and not .txt)
+  const fdTxt = new FormData();
+  fdTxt.append('ticker', 'NODETXT');
+  fdTxt.append('company_name', 'Công ty Node Paste Test');
+  fdTxt.append('industry_id', 'SX');
+  fdTxt.append('fiscal_year', '2025');
+  fdTxt.append('raw_text', 'NODE_UNIQUE_TXT_7711 Doanh nghiệp đã triển khai ERP.');
+  await global.window.fetch('/api/analyze-upload', { method: 'POST', body: fdTxt });
+  const dlTxtResp = await global.window.fetch('/api/reports/NODETXT_2025/pdf');
+  const dlTxtStr = Buffer.from(await dlTxtResp.arrayBuffer()).toString('utf8');
+  if (!dlTxtStr.startsWith('%PDF') || !dlTxtStr.includes('NODE_UNIQUE_TXT_7711')) {
+    throw new Error('Pasted report PDF missing expected content');
+  }
+  console.log('STANDALONE_ORIGINAL_PDF_OK');
+})();
+"""
+        )
+        with tempfile.TemporaryDirectory() as td:
+            js_p = Path(td) / "check_dl_pdf.js"
+            pdf_p = Path(td) / "abc.pdf"
+            js_p.write_text(js_harness, encoding="utf-8")
+            pdf_p.write_bytes(abc_pdf)
+            res = subprocess.run(
+                [node_exe, str(js_p), str(pdf_p)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            assert res.returncode == 0, f"Node PDF check failed: {res.stderr}\n{res.stdout}"
+            assert "STANDALONE_ORIGINAL_PDF_OK" in res.stdout
+
+
+# ==============================================================================
+# 5. KIỂM THỬ MỞ RỘNG GIAI ĐOẠN 1-4 (MULTIFORMAT, NOISE GUARD, ML PIPELINE, API MỚI)
+# ==============================================================================
+
+def test_phase1_multipage_scan_signature_gate_and_spaced_letters():
+    import fitz  # type: ignore
+    from backend.pdf_processor import _repair_spaced_vietnamese_letters, extract_pages_from_pdf
+    from backend.rag_llm_engine import analyze_report_pipeline
+
+    repaired = _repair_spaced_vietnamese_letters("Công ty tri ể n khai chuy ể n đ ổ i s ố ở Hà Nội năm 2025.")
+    assert "triển khai" in repaired, f"Expected 'triển khai' in: {repaired}"
+    assert "chuyển đổi số" in repaired, f"Expected 'chuyển đổi số' in: {repaired}"
+    assert "ở Hà Nội" in repaired, f"Must preserve standalone Vietnamese words: {repaired}"
+
+    # 12-page PDF with only Foxit CA digital signature stamp on Page 1 & blank/image pages 2-12
+    doc_sig = fitz.open()
+    p1 = doc_sig.new_page()
+    p1.insert_text(
+        (50, 100),
+        "Digitally signed by NGAN HANG TMCP ABC\nSignature is valid\nVNPT-CA\nFoxit Reader\nSigned Date: 2025-03-20",
+        fontsize=11,
+    )
+    for _ in range(11):
+        doc_sig.new_page()
+    sig_pdf_bytes = doc_sig.tobytes()
+    doc_sig.close()
+
+    sig_pages = extract_pages_from_pdf(sig_pdf_bytes, filename="vib_scan_sig.pdf")
+    assert len(sig_pages) == 12
+    assert sig_pages[0]["document_is_readable"] is False
+    sig_res = analyze_report_pipeline(
+        sig_pages,
+        metadata={"report_id": "SIG_SCAN", "ticker": "SIG", "company_name": "Scan Sig", "industry_id": "NH", "fiscal_year": 2025},
+    )
+    assert sig_res["report_metadata"]["analysis_status"] == "INSUFFICIENT_DATA"
+    assert sig_res["overall_evaluation"]["dti_ar_score_100"] is None
+
+    # 12-page PDF with only 1 readable non-signature page (< 15% ratio)
+    doc_low = fitz.open()
+    pl1 = doc_low.new_page()
+    pl1.insert_text(
+        (50, 100),
+        "Bao cao thuong nien ngan hang nam 2025. Ngan hang trien khai he thong ngan hang so cho khach hang.",
+        fontsize=11,
+    )
+    for _ in range(11):
+        doc_low.new_page()
+    low_pdf_bytes = doc_low.tobytes()
+    doc_low.close()
+
+    low_pages = extract_pages_from_pdf(low_pdf_bytes, filename="lpb_partial.pdf")
+    assert low_pages[0]["document_is_readable"] is False
+    assert low_pages[0]["document_readability_reason"] == "LOW_READABLE_PAGE_COVERAGE_OCR_REQUIRED"
+
+
+def test_phase1_docx_and_html_document_extraction():
+    from docx import Document as DocxDoc  # type: ignore
+    from backend.pdf_processor import extract_pages_from_document
+    from backend.rag_llm_engine import analyze_report_pipeline
+
+    d = DocxDoc()
+    d.add_heading("BÁO CÁO CHUYỂN ĐỔI SỐ NĂM 2025", level=1)
+    d.add_paragraph("Công ty đã triển khai hệ thống ERP SAP S/4HANA và chữ ký số E-Office cho 95% văn bản nội bộ.")
+    tbl = d.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "Chỉ tiêu số"
+    tbl.cell(0, 1).text = "Kết quả 2025"
+    tbl.cell(1, 0).text = "Giao dịch qua kênh số"
+    tbl.cell(1, 1).text = "89% tổng giao dịch"
+    buf = io.BytesIO()
+    d.save(buf)
+    docx_bytes = buf.getvalue()
+
+    docx_pages = extract_pages_from_document(docx_bytes, filename="bctn_2025.docx")
+    assert len(docx_pages) >= 1
+    assert docx_pages[0]["readable"] is True
+    assert docx_pages[0]["extraction_source"] == "DOCX_PARSER"
+    combined_docx = "\n".join(p["clean_text"] for p in docx_pages)
+    assert "SAP S/4HANA" in combined_docx and "89%" in combined_docx
+
+    html_bytes = (
+        "<!DOCTYPE html><html><head><script>console.log('noise')</script></head>"
+        "<body><h1>Chiến lược Chuyển đổi số</h1>"
+        "<p>Ngân hàng đã vận hành hạ tầng Hybrid Cloud và Data Warehouse đạt 99,9% uptime.</p>"
+        "<table><tr><th>Hạng mục</th><th>Tỷ lệ</th></tr><tr><td>Kênh số</td><td>91%</td></tr></table>"
+        "</body></html>"
+    ).encode("utf-8")
+    html_pages = extract_pages_from_document(html_bytes, filename="ir_report.html")
+    assert len(html_pages) >= 1
+    assert html_pages[0]["extraction_source"] == "HTML_PARSER"
+    combined_html = "\n".join(p["clean_text"] for p in html_pages)
+    assert "Hybrid Cloud" in combined_html and "console.log" not in combined_html
+
+    res = analyze_report_pipeline(
+        docx_pages,
+        metadata={"report_id": "DOCX_TEST", "ticker": "DXT", "company_name": "DX Corp", "industry_id": "CN", "fiscal_year": 2025},
+    )
+    assert res["overall_evaluation"]["dti_ar_score_100"] is not None
+    assert res["overall_evaluation"]["dti_ar_score_100"] > 0
+
+
+def test_phase3_negation_qm_suppression_multichunk_and_context_guards():
+    from backend.dti_schema import get_indicator_by_code
+    from backend.nlp_phobert_ner import classify_chunk_context
+    from backend.rag_llm_engine import _score_indicator_local_builtin, classify_evidence_modality
+
+    # 1. Zero-incident security sentence must NOT trigger VERIFIED_ZERO negation
+    sec_text = (
+        "Ngân hàng đạt chứng nhận an toàn thông tin ISO/IEC 27001, vận hành Trung tâm giám sát an ninh mạng SOC 24/7 "
+        "và trong năm chưa ghi nhận sự cố mất an toàn thông tin hay vi phạm bảo mật nào."
+    )
+    sec_mod = classify_evidence_modality(sec_text)
+    assert sec_mod["modality"] != "NEGATED", f"False negation on security text: {sec_mod}"
+    assert sec_mod["max_score"] >= 2
+
+    # 2. Active operational phrasing without exact phrase "đã triển khai" should still recognize achieved metrics
+    op_text = "Ứng dụng ngân hàng số đã kết nối 1,5 triệu khách hàng với 88% giao dịch thực hiện trực tuyến."
+    op_mod = classify_evidence_modality(op_text)
+    assert op_mod["max_score"] == 3, f"Expected 3 with achieved metric 88%, got: {op_mod}"
+    assert "88%" in op_mod["achieved_metrics"]
+
+    # 3. QM_ZERO_CHUNK_SUPPRESSION fix & Multi-chunk Top-3 selection
+    op1_ind = get_indicator_by_code("OP1")
+    chunks_in = [
+        {
+            "chunk_id": "c1",
+            "page_no": 4,
+            "section_title": "Kế hoạch hành chính",
+            "text": "Doanh nghiệp lên kế hoạch nghiên cứu văn phòng điện tử E-Office trong năm tới.",
+            "retrieval_score": 0.48,
+            "semantic_overlap_score": 0.30,
+            "phobert_prob": 0.62,
+            "text_quality": 1.0,
+        },
+        {
+            "chunk_id": "c2",
+            "page_no": 18,
+            "section_title": "Vận hành số",
+            "text": "Tập đoàn đã triển khai văn phòng điện tử E-Office và chữ ký số cho 96% văn bản nội bộ trên toàn hệ thống.",
+            "retrieval_score": 0.44,
+            "semantic_overlap_score": 0.38,
+            "phobert_prob": 0.36,  # Below old 0.45 bar, but high semantic_overlap_score >= 0.25!
+            "text_quality": 1.0,
+        },
+    ]
+    op1_scored = _score_indicator_local_builtin(op1_ind, chunks_in, "CN")
+    assert op1_scored["score_suggested"] == 3, f"Expected Top-3 multi-chunk + sem>=0.25 rescue to yield 3, got: {op1_scored}"
+    assert op1_scored["page_no"] == 18
+
+    # 4. Macro boilerplate & External B2B contractor guard
+    macro_txt = "Trong bối cảnh kinh tế vĩ mô biến động và tăng trưởng GDP toàn cầu, thực hiện chỉ đạo của Chính phủ về chuyển đổi số quốc gia..."
+    b2b_txt = "Trong năm 2025, công ty trúng thầu gói thầu và ký hợp đồng cung cấp giải pháp ERP và hệ thống giám sát cho khách hàng Sở Thông tin trị giá 240 tỷ đồng."
+    assert classify_chunk_context(macro_txt)["context_label"] == "MACRO_INDUSTRY_BOILERPLATE"
+    assert classify_chunk_context(b2b_txt)["context_label"] == "VENDOR_B2B_CONTRACT"
+
+    in2_ind = get_indicator_by_code("IN2")
+    suppressed = _score_indicator_local_builtin(
+        in2_ind,
+        [
+            {
+                "chunk_id": "b2b1",
+                "page_no": 9,
+                "section_title": "Kết quả kinh doanh",
+                "text": b2b_txt,
+                "retrieval_score": 0.55,
+                "semantic_overlap_score": 0.40,
+                "phobert_prob": 0.65,
+                "text_quality": 1.0,
+                "context_label": "VENDOR_B2B_CONTRACT",
+            }
+        ],
+        "CN",
+    )
+    assert suppressed["status_flag"] == "NO_EVIDENCE" and suppressed["score_suggested"] == 0
+
+
+def test_phase2_4_ml_pipeline_and_calibration_iaa():
+    import tempfile
+    from ml_pipeline.dataset_builder import build_company_disjoint_splits, build_context_samples_from_corpus
+    from ml_pipeline.train_sklearn_context import train_and_evaluate_context_classifier
+    from backend.weighting_reliability import compute_inter_annotator_agreement, compute_reliability_calibration_bins
+    from backend.database import get_validation_metrics_from_db, save_analyzed_report, update_expert_review
+    from backend.rag_llm_engine import analyze_report_pipeline
+    from backend.pdf_processor import get_sample_report_by_id
+
+    samples = build_context_samples_from_corpus()
+    splits = build_company_disjoint_splits(samples, val_ratio=0.15, test_ratio=0.20, seed=7)
+    assert set(splits["train_tickers"]).isdisjoint(set(splits["test_tickers"]))
+    assert set(splits["val_tickers"]).isdisjoint(set(splits["test_tickers"]))
+
+    sk_metrics = train_and_evaluate_context_classifier(samples=samples, seed=7)
+    assert sk_metrics["status"] == "VALID"
+    assert sk_metrics["test_count"] > 0
+
+    # Calibration honesty & math
+    assert compute_reliability_calibration_bins([])["status"] == "INSUFFICIENT_DATA"
+    cal = compute_reliability_calibration_bins(
+        [
+            {"confidence": 0.90, "is_correct": True},
+            {"confidence": 0.85, "is_correct": True},
+            {"confidence": 0.30, "is_correct": False},
+        ],
+        num_bins=5,
+    )
+    assert cal["status"] == "VALID" and cal["ece"] is not None and 0.0 <= cal["ece"] <= 1.0
+
+    # Multi-reviewer IAA via DB update_expert_review
+    iaa_empty = compute_inter_annotator_agreement([])
+    assert iaa_empty["status"] == "INSUFFICIENT_EXPERT_DATA" and iaa_empty["cohen_kappa_weighted"] is None
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_db = os.path.join(td, "iaa_test.sqlite")
+        rep = get_sample_report_by_id("VCB_2024")
+        analyzed = analyze_report_pipeline(
+            pages=rep["pages"],
+            metadata={"report_id": "IAA_VCB", "ticker": "VCB", "company_name": rep["company_name"], "industry_id": "NH", "fiscal_year": 2024},
+        )
+        save_analyzed_report(analyzed, pages=rep["pages"], db_path=tmp_db)
+        update_expert_review("IAA_VCB", [{"field_code": "CX1", "score_final": 3, "action": "accept"}, {"field_code": "ST1", "score_final": 2, "action": "modify"}], reviewer_name="Chuyên gia A", db_path=tmp_db)
+        update_expert_review("IAA_VCB", [{"field_code": "CX1", "score_final": 3, "action": "accept"}, {"field_code": "ST1", "score_final": 3, "action": "modify"}], reviewer_name="Chuyên gia B", db_path=tmp_db)
+        val = get_validation_metrics_from_db(db_path=tmp_db)
+        assert val["reviewers_summary"]["distinct_reviewers_count"] == 2
+        assert val["inter_annotator_agreement"]["total_pairs"] == 2
+        assert val["inter_annotator_agreement"]["cohen_kappa_weighted"] is not None
+        assert val["calibration_summary"]["status"] == "VALID"
+
+
+def test_phase3_4_storage_timeline_batch_and_validation_pdf_api():
+    import tempfile
+    import zipfile
+    from backend.storage import read_document_bytes, store_document_bytes
+    from backend.database import _get_db_path, get_connection
+    from app import app
+
+    # 1. Content-addressed storage & SHA-256 deduplication
+    with tempfile.TemporaryDirectory() as sd:
+        payload = b"Bao cao chuyen doi so luu tru SHA256."
+        m1 = store_document_bytes(payload, filename="demo.txt", storage_dir=sd)
+        m2 = store_document_bytes(payload, filename="demo.txt", storage_dir=sd)
+        assert m1["sha256"] == m2["sha256"]
+        assert read_document_bytes(m1["rel_path"], expected_sha256=m1["sha256"], storage_dir=sd) == payload
+        assert read_document_bytes("../outside.txt", storage_dir=sd) is None
+
+    created_ids = ["ZTEST_2023", "ZTEST_2024"]
+    try:
+        with TestClient(app) as client:
+            # 2. Validation PDF report API
+            pdf_resp = client.get("/api/export/validation-report/pdf")
+            assert pdf_resp.status_code == 200
+            assert "application/pdf" in pdf_resp.headers.get("content-type", "")
+            assert pdf_resp.content.lstrip().startswith(b"%PDF")
+
+            # 3. Batch Analyze via .zip + multi-year timeline
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w") as zf:
+                zf.writestr(
+                    "ZTEST_2023.txt",
+                    "Báo cáo năm 2023: Công ty dự kiến nghiên cứu chiến lược chuyển đổi số và ERP.",
+                )
+                zf.writestr(
+                    "ZTEST_2024.txt",
+                    "Báo cáo năm 2024: Tập đoàn đã triển khai đồng bộ ERP SAP S/4HANA, Hybrid Cloud, Văn phòng điện tử E-Office, SOC 24/7 và Data Warehouse phục vụ 94% tác nghiệp.",
+                )
+            zbuf.seek(0)
+
+            batch_resp = client.post(
+                "/api/batch-analyze",
+                data={"ticker_prefix": "ZTEST", "industry_id": "CN", "fiscal_year": "2024"},
+                files=[("files", ("batch_reports.zip", zbuf.getvalue(), "application/zip"))],
+            )
+            assert batch_resp.status_code == 200, batch_resp.text
+            bdata = batch_resp.json()
+            assert bdata["status"] == "COMPLETED"
+            assert bdata["completed_files"] == 2
+            job_check = client.get(f"/api/batch-jobs/{bdata['job_id']}")
+            assert job_check.status_code == 200 and job_check.json()["job_id"] == bdata["job_id"]
+
+            tl_resp = client.get("/api/analytics/company/ZTEST/timeline")
+            assert tl_resp.status_code == 200, tl_resp.text
+            tl = tl_resp.json()
+            assert tl["years_covered"] == [2023, 2024]
+            assert tl["timeline"][1]["delta_dti_yoy"] is not None
+    finally:
+        # Clean temporary test artifacts from default SQLite DB so 6 official samples stay pristine
+        conn = get_connection()
+        try:
+            with conn:
+                for rid in created_ids:
+                    conn.execute("DELETE FROM reports WHERE report_id = ?", (rid,))
+                conn.execute("DELETE FROM batch_jobs WHERE industry_id = 'CN' AND total_files = 2")
+        finally:
+            conn.close()
+
+
 class TestAIBaoCaoChuyenDoi(unittest.TestCase):
     def test_01_schema_6_pillars_and_18_indicators(self):
         test_schema_6_pillars_and_18_indicators()
@@ -1496,6 +2013,24 @@ class TestAIBaoCaoChuyenDoi(unittest.TestCase):
 
     def test_advisor_08_09_package_includes_tests_and_preserves_expert_history(self):
         test_advisor_08_09_package_includes_tests_and_preserves_expert_history()
+
+    def test_13_download_original_uploaded_pdf_end_to_end(self):
+        test_13_download_original_uploaded_pdf_end_to_end()
+
+    def test_14_phase1_multipage_scan_signature_gate_and_spaced_letters(self):
+        test_phase1_multipage_scan_signature_gate_and_spaced_letters()
+
+    def test_15_phase1_docx_and_html_document_extraction(self):
+        test_phase1_docx_and_html_document_extraction()
+
+    def test_16_phase3_negation_qm_suppression_multichunk_and_context_guards(self):
+        test_phase3_negation_qm_suppression_multichunk_and_context_guards()
+
+    def test_17_phase2_4_ml_pipeline_and_calibration_iaa(self):
+        test_phase2_4_ml_pipeline_and_calibration_iaa()
+
+    def test_18_phase3_4_storage_timeline_batch_and_validation_pdf_api(self):
+        test_phase3_4_storage_timeline_batch_and_validation_pdf_api()
 
 
 if __name__ == "__main__":

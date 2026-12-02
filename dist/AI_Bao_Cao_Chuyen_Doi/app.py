@@ -13,8 +13,12 @@ import io
 import json
 import re
 import sys
+import threading
 import types
+import unicodedata
 import urllib.parse
+import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -86,7 +90,7 @@ class _CaseInsensitiveHeaders(dict):
 
 def _encode_multipart_formdata(
     data: Optional[Dict[str, Any]] = None,
-    files: Optional[Dict[str, Any]] = None,
+    files: Any = None,
 ) -> Tuple[bytes, str]:
     """Encodes form fields and uploaded files into standard RFC 7578 multipart/form-data bytes."""
     boundary = "----AIBaoCaoChuyenDoiBoundary7MA4YWxkTrZu0gW"
@@ -103,42 +107,49 @@ def _encode_multipart_formdata(
                 + b"\r\n"
             )
 
+    file_items: List[Tuple[str, Any]] = []
     if isinstance(files, dict):
-        for field_name, file_info in files.items():
-            if file_info is None:
-                continue
-            fname = "upload.bin"
-            fbytes = b""
-            ctype = "application/octet-stream"
-            if isinstance(file_info, (tuple, list)):
-                if len(file_info) >= 1 and file_info[0] is not None:
-                    fname = str(file_info[0])
-                if len(file_info) >= 2:
-                    raw = file_info[1]
-                    if hasattr(raw, "read"):
-                        r = raw.read()
-                        fbytes = r.encode("utf-8") if isinstance(r, str) else bytes(r)
-                    elif isinstance(raw, str):
-                        fbytes = raw.encode("utf-8")
-                    elif isinstance(raw, (bytes, bytearray)):
-                        fbytes = bytes(raw)
-                if len(file_info) >= 3 and file_info[2]:
-                    ctype = str(file_info[2])
-            elif hasattr(file_info, "read"):
-                r = file_info.read()
-                fbytes = r.encode("utf-8") if isinstance(r, str) else bytes(r)
-                fname = getattr(file_info, "name", "upload.bin")
-            elif isinstance(file_info, (bytes, bytearray)):
-                fbytes = bytes(file_info)
-            elif isinstance(file_info, str):
-                fbytes = file_info.encode("utf-8")
+        file_items = list(files.items())
+    elif isinstance(files, (list, tuple)):
+        for entry in files:
+            if isinstance(entry, (tuple, list)) and len(entry) == 2:
+                file_items.append((str(entry[0]), entry[1]))
 
-            header_part = (
-                f'--{boundary}\r\n'
-                f'Content-Disposition: form-data; name="{field_name}"; filename="{fname}"\r\n'
-                f"Content-Type: {ctype}\r\n\r\n"
-            ).encode("utf-8")
-            chunks.append(header_part + fbytes + b"\r\n")
+    for field_name, file_info in file_items:
+        if file_info is None:
+            continue
+        fname = "upload.bin"
+        fbytes = b""
+        ctype = "application/octet-stream"
+        if isinstance(file_info, (tuple, list)):
+            if len(file_info) >= 1 and file_info[0] is not None:
+                fname = str(file_info[0])
+            if len(file_info) >= 2:
+                raw = file_info[1]
+                if hasattr(raw, "read"):
+                    r = raw.read()
+                    fbytes = r.encode("utf-8") if isinstance(r, str) else bytes(r)
+                elif isinstance(raw, str):
+                    fbytes = raw.encode("utf-8")
+                elif isinstance(raw, (bytes, bytearray)):
+                    fbytes = bytes(raw)
+            if len(file_info) >= 3 and file_info[2]:
+                ctype = str(file_info[2])
+        elif hasattr(file_info, "read"):
+            r = file_info.read()
+            fbytes = r.encode("utf-8") if isinstance(r, str) else bytes(r)
+            fname = getattr(file_info, "name", "upload.bin")
+        elif isinstance(file_info, (bytes, bytearray)):
+            fbytes = bytes(file_info)
+        elif isinstance(file_info, str):
+            fbytes = file_info.encode("utf-8")
+
+        header_part = (
+            f'--{boundary}\r\n'
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{fname}"\r\n'
+            f"Content-Type: {ctype}\r\n\r\n"
+        ).encode("utf-8")
+        chunks.append(header_part + fbytes + b"\r\n")
 
     chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
@@ -206,7 +217,7 @@ def _execute_asgi_request_sync(
     elif files is not None or isinstance(data, dict):
         body_bytes, default_content_type = _encode_multipart_formdata(
             data=data if isinstance(data, dict) else None,
-            files=files if isinstance(files, dict) else None,
+            files=files if isinstance(files, (dict, list, tuple)) else None,
         )
     elif content is not None:
         body_bytes = content if isinstance(content, bytes) else str(content).encode("utf-8")
@@ -516,14 +527,20 @@ from pydantic import BaseModel, Field
 
 from backend.database import (
     FIELD_ORDER_18,
+    create_batch_job,
     get_all_reports_summary,
+    get_batch_job,
+    get_company_timeline,
     get_report_detail,
+    get_report_source_file,
     get_system_validation_dashboard,
     init_db,
     save_analyzed_report,
     seed_default_sample_reports,
+    update_batch_job,
     update_expert_review,
 )
+from backend.storage import get_storage_stats, infer_document_media_type
 
 
 def _resolve_frontend_dir() -> Path:
@@ -621,12 +638,19 @@ async def api_health() -> Dict[str, Any]:
             "engine_mode": "rule_based_keyword_bm25",
             "is_neural_phobert_loaded": False,
         }
+    storage_info: Dict[str, Any] = {}
+    try:
+        storage_info = get_storage_stats()
+    except Exception:
+        storage_info = {"mode": "sqlite_blob"}
     return {
         "status": "ok",
         "app_name": "AI Báo Cáo Chuyển Đổi",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "framework": _FRAMEWORK_NAME,
+        "supported_formats": [".pdf", ".docx", ".html", ".htm", ".txt", ".md"],
         "nlp_engine": nlp_info,
+        "storage": storage_info,
     }
 
 
@@ -699,22 +723,89 @@ async def api_get_sample_reports() -> Dict[str, Any]:
     }
 
 
+def _build_content_disposition(filename: str, fallback_name: str = "report.pdf") -> str:
+    clean_name = Path(str(filename or fallback_name)).name.replace("\r", "").replace("\n", "").replace('"', "_")
+    if not clean_name:
+        clean_name = fallback_name
+    ascii_only = (
+        unicodedata.normalize("NFKD", clean_name)
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    ascii_safe = re.sub(r"[^A-Za-z0-9._\-]", "_", ascii_only).strip("._") or fallback_name
+    if "." not in ascii_safe and "." in clean_name:
+        ext = clean_name.rsplit(".", 1)[-1]
+        ascii_safe = f"{ascii_safe}.{re.sub(r'[^A-Za-z0-9]', '', ext) or 'pdf'}"
+    utf8_quoted = urllib.parse.quote(clean_name)
+    return f"attachment; filename=\"{ascii_safe}\"; filename*=UTF-8''{utf8_quoted}"
+
+
+def _resolve_report_pdf_response(report_id: str) -> Response:
+    _ensure_ready()
+    from backend.pdf_processor import (
+        generate_pdf_bytes_from_report_data,
+        generate_sample_pdf_bytes,
+        get_sample_report_by_id,
+    )
+
+    src = get_report_source_file(report_id)
+    if src and src.get("file_bytes"):
+        raw_bytes = bytes(src["file_bytes"])
+        src_name = str(src.get("filename") or f"{report_id}.pdf")
+        src_type = str(src.get("media_type") or "")
+        if src_type == "application/pdf" or src_name.lower().endswith(".pdf") or b"%PDF" in raw_bytes[:1024]:
+            return Response(
+                content=raw_bytes,
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": _build_content_disposition(src_name, f"{report_id}.pdf"),
+                },
+            )
+
+    detail = get_report_detail(report_id)
+    if src and detail:
+        stem = Path(str(src.get("filename") or report_id)).stem or report_id
+        pdf_bytes = generate_pdf_bytes_from_report_data(detail)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": _build_content_disposition(f"{stem}.pdf", f"{report_id}.pdf"),
+            },
+        )
+
+    sample = get_sample_report_by_id(report_id)
+    if detail and sample is None:
+        pdf_bytes = generate_pdf_bytes_from_report_data(detail)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": _build_content_disposition(f"{report_id}.pdf", f"{report_id}.pdf"),
+            },
+        )
+
+    if sample is not None:
+        pdf_bytes = generate_sample_pdf_bytes(report_id)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": _build_content_disposition(f"{report_id}.pdf", f"{report_id}.pdf"),
+            },
+        )
+
+    raise HTTPException(status_code=404, detail=f"Không tìm thấy báo cáo '{report_id}'.")
+
+
+@app.get("/api/reports/{report_id}/pdf")
+async def api_download_report_pdf(report_id: str) -> Response:
+    return _resolve_report_pdf_response(report_id)
+
+
 @app.get("/api/sample-reports/{report_id}/pdf")
 async def api_download_sample_pdf(report_id: str) -> Response:
-    from backend.pdf_processor import generate_sample_pdf_bytes
-
-    try:
-        pdf_bytes = generate_sample_pdf_bytes(report_id)
-    except Exception as exc:
-        raise HTTPException(status_code=404, detail=f"Sample report '{report_id}' not found: {exc}")
-
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": f'attachment; filename="{report_id}.pdf"',
-        },
-    )
+    return _resolve_report_pdf_response(report_id)
 
 
 async def _reanalyze_report_impl(report_id: str, request: Request) -> Dict[str, Any]:
@@ -724,6 +815,7 @@ async def _reanalyze_report_impl(report_id: str, request: Request) -> Dict[str, 
 
     sample = get_sample_report_by_id(report_id)
     existing_detail = get_report_detail(report_id)
+    has_uploaded_source = get_report_source_file(report_id) is not None
 
     if not sample and not existing_detail:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy báo cáo '{report_id}'.")
@@ -741,7 +833,15 @@ async def _reanalyze_report_impl(report_id: str, request: Request) -> Dict[str, 
     except Exception:
         pass
 
-    if sample:
+    if sample and not has_uploaded_source and not existing_detail:
+        use_sample = True
+    elif sample and not has_uploaded_source and existing_detail:
+        # Built-in seeded sample (preserve sample pages unless replaced by custom upload/paste)
+        use_sample = str((existing_detail.get("report_metadata") or {}).get("source_filename") or "") == ""
+    else:
+        use_sample = False
+
+    if use_sample and sample:
         metadata = {
             "report_id": sample.get("report_id", report_id),
             "ticker": sample.get("ticker", "DN"),
@@ -807,6 +907,10 @@ async def api_analyze_upload(request: Request) -> Dict[str, Any]:
     report_id_custom: Optional[str] = request.query_params.get("report_id")
 
     pages: List[Dict[str, Any]] = []
+    source_file_bytes: Optional[bytes] = None
+    source_filename: Optional[str] = None
+    source_media_type: Optional[str] = None
+    clear_source_file = True
 
     if "application/json" in content_type:
         body = await request.json()
@@ -887,8 +991,13 @@ async def api_analyze_upload(request: Request) -> Dict[str, Any]:
             filename = "upload.txt"
 
         if file_bytes:
+            source_file_bytes = bytes(file_bytes)
+            source_filename = Path(str(filename or "report.pdf")).name or "report.pdf"
+            source_media_type = infer_document_media_type(source_filename, source_file_bytes)
+            clear_source_file = False
             pages = extract_pages_from_pdf(file_bytes, filename=filename)
         elif raw_text_str:
+            clear_source_file = True
             pages = extract_pages_from_pdf(raw_text_str.encode("utf-8"), filename="upload.txt")
         else:
             raise HTTPException(
@@ -920,7 +1029,14 @@ async def api_analyze_upload(request: Request) -> Dict[str, Any]:
         mode=mode,
         llm_config=llm_config,
     )
-    saved = save_analyzed_report(result_dict=result_dict, pages=pages)
+    saved = save_analyzed_report(
+        result_dict=result_dict,
+        pages=pages,
+        source_file_bytes=source_file_bytes,
+        source_filename=source_filename,
+        source_media_type=source_media_type,
+        clear_source_file=clear_source_file,
+    )
     return saved
 
 
@@ -1050,6 +1166,220 @@ async def api_export_csv(report_id: str) -> Response:
         media_type="text/csv; charset=utf-8",
         headers={
             "Content-Disposition": f'attachment; filename="{report_id}_18_nhan_dti.csv"',
+        },
+    )
+
+
+@app.get("/api/analytics/company/{ticker}/timeline")
+async def api_company_timeline(ticker: str) -> Dict[str, Any]:
+    _ensure_ready()
+    timeline_data = get_company_timeline(ticker)
+    if not timeline_data:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Chưa có dữ liệu báo cáo cho mã doanh nghiệp '{ticker}'.",
+        )
+    return timeline_data
+
+
+def _collect_batch_documents(
+    raw_uploads: List[Tuple[str, bytes]],
+) -> List[Tuple[str, bytes]]:
+    """Expands plain uploads and .zip archives into a flat list of (filename, bytes)."""
+    supported_exts = (".pdf", ".docx", ".html", ".htm", ".txt", ".md")
+    docs: List[Tuple[str, bytes]] = []
+    for fname, fbytes in raw_uploads:
+        if not fbytes:
+            continue
+        clean_name = Path(str(fname or "report.pdf")).name or "report.pdf"
+        low = clean_name.lower()
+        is_zip = low.endswith(".zip")
+        if not is_zip and fbytes[:4] == b"PK\x03\x04" and not low.endswith(".docx"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(fbytes)) as zf:
+                    is_zip = "word/document.xml" not in zf.namelist()
+            except Exception:
+                is_zip = False
+        if is_zip:
+            try:
+                with zipfile.ZipFile(io.BytesIO(fbytes)) as zf:
+                    for info in zf.infolist()[:50]:
+                        if info.is_dir() or "__MACOSX/" in info.filename:
+                            continue
+                        inner_name = Path(info.filename).name
+                        if not inner_name or not inner_name.lower().endswith(supported_exts):
+                            continue
+                        inner_bytes = zf.read(info.filename)
+                        if inner_bytes:
+                            docs.append((inner_name, inner_bytes))
+            except Exception:
+                continue
+        else:
+            docs.append((clean_name, bytes(fbytes)))
+    return docs[:50]
+
+
+def _execute_batch_job(
+    job_id: str,
+    documents: List[Tuple[str, bytes]],
+    ticker_prefix: str,
+    industry_id: str,
+    default_fiscal_year: int,
+    mode: str,
+) -> Dict[str, Any]:
+    from backend.pdf_processor import extract_pages_from_pdf
+    from backend.rag_llm_engine import analyze_report_pipeline
+
+    results: List[Dict[str, Any]] = []
+    completed = 0
+    failed = 0
+    for idx, (fname, fbytes) in enumerate(documents, start=1):
+        try:
+            stem = Path(fname).stem.strip()
+            m = re.match(r"^([A-Za-z0-9]{2,8})(?:[_\-\s]+(20\d{2}))?", stem)
+            inferred_ticker = (m.group(1).upper() if m else f"{ticker_prefix}{idx}")[:12]
+            inferred_year = int(m.group(2)) if (m and m.group(2)) else default_fiscal_year
+            rep_id = f"{inferred_ticker}_{inferred_year}"
+            pages = extract_pages_from_pdf(fbytes, filename=fname)
+            meta = {
+                "report_id": rep_id,
+                "ticker": inferred_ticker,
+                "company_name": f"{inferred_ticker} ({fname})",
+                "industry_id": industry_id if industry_id in ("NH", "CN", "SX") else "CN",
+                "fiscal_year": inferred_year,
+            }
+            analyzed = analyze_report_pipeline(pages=pages, metadata=meta, mode=mode)
+            saved = save_analyzed_report(
+                result_dict=analyzed,
+                pages=pages,
+                source_file_bytes=fbytes,
+                source_filename=fname,
+                source_media_type=infer_document_media_type(fname, fbytes),
+                clear_source_file=False,
+            )
+            ov = saved.get("overall_evaluation", {})
+            rm = saved.get("report_metadata", {})
+            completed += 1
+            results.append(
+                {
+                    "filename": fname,
+                    "report_id": saved.get("report_id"),
+                    "ticker": inferred_ticker,
+                    "fiscal_year": inferred_year,
+                    "analysis_status": rm.get("analysis_status", "COMPLETED"),
+                    "dti_ar_score": ov.get("dti_ar_score_100"),
+                    "reliability_rate": ov.get("report_reliability_rate_percent"),
+                    "status": "OK",
+                }
+            )
+        except Exception as exc:
+            failed += 1
+            results.append(
+                {
+                    "filename": fname,
+                    "status": "FAILED",
+                    "error": str(exc),
+                }
+            )
+
+    final_status = (
+        "COMPLETED"
+        if failed == 0
+        else ("PARTIAL_COMPLETED" if completed > 0 else "FAILED")
+    )
+    updated = update_batch_job(
+        job_id=job_id,
+        status=final_status,
+        completed_files=completed,
+        failed_files=failed,
+        results=results,
+    )
+    return updated or {"job_id": job_id, "status": final_status, "results": results}
+
+
+@app.post("/api/batch-analyze")
+async def api_batch_analyze(request: Request) -> Dict[str, Any]:
+    _ensure_ready()
+    form = await request.form()
+    ticker_prefix = str(form.get("ticker_prefix") or request.query_params.get("ticker_prefix") or "BATCH").strip().upper()
+    industry_id = str(form.get("industry_id") or request.query_params.get("industry_id") or "CN").strip().upper()
+    mode = str(form.get("mode") or request.query_params.get("mode") or "local_builtin").strip()
+    bg_raw = str(form.get("background") or request.query_params.get("background") or "").strip().lower()
+    run_background = bg_raw in {"1", "true", "yes"}
+    try:
+        fiscal_year = int(str(form.get("fiscal_year") or request.query_params.get("fiscal_year") or "2024"))
+    except ValueError:
+        fiscal_year = 2024
+
+    raw_uploads: List[Tuple[str, bytes]] = []
+    for key in ("files", "file"):
+        for item in form.getlist(key):
+            if hasattr(item, "read"):
+                raw_bytes = await item.read()
+                fname = getattr(item, "filename", "report.pdf") or "report.pdf"
+                if raw_bytes:
+                    raw_uploads.append((str(fname), bytes(raw_bytes)))
+            elif isinstance(item, (bytes, bytearray)) and item:
+                raw_uploads.append(("upload.pdf", bytes(item)))
+
+    documents = _collect_batch_documents(raw_uploads)
+    if not documents:
+        raise HTTPException(
+            status_code=400,
+            detail="Vui lòng chọn ít nhất 1 tệp (.pdf, .docx, .html, .txt hoặc .zip) để phân tích hàng loạt.",
+        )
+
+    job_id = f"batch_{uuid.uuid4().hex[:12]}"
+    created = create_batch_job(
+        job_id=job_id,
+        total_files=len(documents),
+        mode=mode,
+        industry_id=industry_id if industry_id in ("NH", "CN", "SX") else "CN",
+    )
+    if run_background:
+        th = threading.Thread(
+            target=_execute_batch_job,
+            args=(job_id, documents, ticker_prefix, industry_id, fiscal_year, mode),
+            daemon=True,
+        )
+        th.start()
+        return created
+
+    return _execute_batch_job(
+        job_id=job_id,
+        documents=documents,
+        ticker_prefix=ticker_prefix,
+        industry_id=industry_id,
+        default_fiscal_year=fiscal_year,
+        mode=mode,
+    )
+
+
+@app.get("/api/batch-jobs/{job_id}")
+async def api_get_batch_job(job_id: str) -> Dict[str, Any]:
+    _ensure_ready()
+    job = get_batch_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy tác vụ hàng loạt '{job_id}'.")
+    return job
+
+
+@app.get("/api/export/validation-report/pdf")
+async def api_export_validation_report_pdf() -> Response:
+    _ensure_ready()
+    from backend.report_exporter import generate_validation_report_pdf_bytes
+
+    dashboard = get_system_validation_dashboard()
+    summaries = get_all_reports_summary()
+    pdf_bytes = generate_validation_report_pdf_bytes(dashboard=dashboard, summaries=summaries)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": _build_content_disposition(
+                "Bao_Cao_Kiem_Dinh_He_Thong_DTI.pdf",
+                "Bao_Cao_Kiem_Dinh_He_Thong_DTI.pdf",
+            ),
         },
     )
 

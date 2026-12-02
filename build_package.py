@@ -57,6 +57,83 @@ STANDALONE_ENGINE_JS = r"""
     } catch (e) {}
   }
 
+  // Persist original uploaded source files (PDF/TXT bytes) in RAM + IndexedDB so large real PDFs
+  // can be re-downloaded byte-for-byte in Standalone Offline mode without hitting localStorage limits.
+  const uploadedSourceFiles = {};
+
+  function openSourceFilesIDB() {
+    return new Promise((resolve) => {
+      if (typeof indexedDB === "undefined") {
+        resolve(null);
+        return;
+      }
+      try {
+        const req = indexedDB.open("ai_bccd_files_v1", 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains("files")) {
+            db.createObjectStore("files", { keyPath: "report_id" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+
+  async function saveUploadedSourceFileJS(reportId, filename, mimeType, bytesUint8) {
+    if (!reportId || !bytesUint8) return;
+    const record = {
+      report_id: reportId,
+      filename: filename || `${reportId}.pdf`,
+      mimeType: mimeType || "application/pdf",
+      bytes: bytesUint8 instanceof Uint8Array ? bytesUint8 : new Uint8Array(bytesUint8),
+    };
+    uploadedSourceFiles[reportId] = record;
+    const db = await openSourceFilesIDB();
+    if (!db) return;
+    try {
+      const tx = db.transaction("files", "readwrite");
+      tx.objectStore("files").put(record);
+    } catch (e) {}
+  }
+
+  async function deleteUploadedSourceFileJS(reportId) {
+    if (!reportId) return;
+    delete uploadedSourceFiles[reportId];
+    const db = await openSourceFilesIDB();
+    if (!db) return;
+    try {
+      const tx = db.transaction("files", "readwrite");
+      tx.objectStore("files").delete(reportId);
+    } catch (e) {}
+  }
+
+  async function getUploadedSourceFileJS(reportId) {
+    if (uploadedSourceFiles[reportId]) return uploadedSourceFiles[reportId];
+    const db = await openSourceFilesIDB();
+    if (!db) return null;
+    return await new Promise((resolve) => {
+      try {
+        const tx = db.transaction("files", "readonly");
+        const req = tx.objectStore("files").get(reportId);
+        req.onsuccess = () => {
+          const rec = req.result || null;
+          if (rec && rec.bytes) {
+            rec.bytes = rec.bytes instanceof Uint8Array ? rec.bytes : new Uint8Array(rec.bytes);
+            uploadedSourceFiles[reportId] = rec;
+          }
+          resolve(rec);
+        };
+        req.onerror = () => resolve(null);
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+
   // --------------------------------------------------------------------------
   // Vietnamese Font & Unicode Repairers (TCVN3, VNI-Windows, Mojibake, NFD)
   // --------------------------------------------------------------------------
@@ -607,9 +684,10 @@ STANDALONE_ENGINE_JS = r"""
     return out.join("\n");
   }
 
-  async function extractTextFromUploadedFileJS(fileObj) {
-    const ab = await fileObj.arrayBuffer();
-    const bytes = new Uint8Array(ab);
+  async function extractTextFromUploadedFileJS(fileObj, preloadedBytes) {
+    const bytes = preloadedBytes
+      ? (preloadedBytes instanceof Uint8Array ? preloadedBytes : new Uint8Array(preloadedBytes))
+      : new Uint8Array(await fileObj.arrayBuffer());
     const fname = (fileObj && fileObj.name) || "upload.txt";
 
     // Check %PDF header within first 1024 bytes
@@ -1807,8 +1885,8 @@ STANDALONE_ENGINE_JS = r"""
     };
   }
 
-  function triggerDownloadBlob(filename, contentStr, mimeType) {
-    const blob = new Blob([contentStr], { type: mimeType });
+  function triggerDownloadBlob(filename, contentData, mimeType) {
+    const blob = contentData instanceof Blob ? contentData : new Blob([contentData], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -1819,6 +1897,96 @@ STANDALONE_ENGINE_JS = r"""
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
     }, 500);
+  }
+
+  function makeContentDispositionJS(filename, fallbackName = "report.pdf") {
+    const rawName = String(filename || fallbackName).replace(/[\r\n"]/g, "_");
+    const asciiSafe = rawName
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^\x20-\x7E]/g, "_")
+      .replace(/[^A-Za-z0-9._\-]/g, "_")
+      .replace(/^[._]+|[._]+$/g, "") || fallbackName;
+    return `attachment; filename="${asciiSafe}"; filename*=UTF-8''${encodeURIComponent(rawName)}`;
+  }
+
+  function toAsciiFoldForPdfStreamJS(text) {
+    return String(text || "")
+      .replace(/đ/g, "d")
+      .replace(/Đ/g, "D")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^\x20-\x7E]/g, " ")
+      .replace(/\\/g, "\\\\")
+      .replace(/\(/g, "\\(")
+      .replace(/\)/g, "\\)");
+  }
+
+  function buildMinimalPdfBytesFromReportJS(detail) {
+    const rid = detail.report_id || "report";
+    const ticker = detail.ticker || (detail.report_metadata && detail.report_metadata.ticker) || "DN";
+    const year = detail.fiscal_year || (detail.report_metadata && detail.report_metadata.fiscal_year) || 2024;
+    const pages = detail.pages || [];
+    const headerAscii = toAsciiFoldForPdfStreamJS(`BAO CAO THUONG NIEN ${year} - ${detail.company_name || ticker} (${ticker})`);
+    const streamCmds = [`BT /F1 12 Tf 40 780 Td (${headerAscii.slice(0, 90)}) Tj ET`];
+    const previewLines = [];
+    pages.slice(0, 3).forEach((p, idx) => {
+      const pTxt = String(p.clean_text || p.raw_text || "").replace(/\s+/g, " ").trim();
+      if (pTxt) previewLines.push(`[Trang ${p.page_no || idx + 1}] ${pTxt.slice(0, 140)}`);
+    });
+    let y = 752;
+    previewLines.forEach((ln) => {
+      const asciiLn = toAsciiFoldForPdfStreamJS(ln);
+      for (let off = 0; off < asciiLn.length && y > 60; off += 85) {
+        streamCmds.push(`BT /F1 9 Tf 40 ${y} Td (${asciiLn.slice(off, off + 85)}) Tj ET`);
+        y -= 14;
+      }
+      y -= 6;
+    });
+    const streamBody = streamCmds.join("\n");
+    const embeddedBlocks = (pages.length > 0 ? pages : [{ clean_text: detail.company_name || rid }])
+      .map((p) => `%%PAGE_START\n${p.clean_text || p.raw_text || ""}\n%%PAGE_END`)
+      .join("\n");
+    const pdfStr =
+      "%PDF-1.4\n" +
+      "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" +
+      "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n" +
+      "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 4 0 R >>\nendobj\n" +
+      `4 0 obj\n<< /Length ${streamBody.length} >>\nstream\n${streamBody}\nendstream\nendobj\n` +
+      `${embeddedBlocks}\n` +
+      "xref\n0 5\n0000000000 65535 f \n" +
+      "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+    return new TextEncoder().encode(pdfStr);
+  }
+
+  async function resolveOfflinePdfPayload(rid) {
+    const src = await getUploadedSourceFileJS(rid);
+    if (src && src.bytes && src.bytes.length > 0) {
+      const headLatin1 = bytesToLatin1String(src.bytes.subarray(0, Math.min(1024, src.bytes.length)));
+      const isPdfFile =
+        src.mimeType === "application/pdf" ||
+        String(src.filename || "").toLowerCase().endsWith(".pdf") ||
+        headLatin1.indexOf("%PDF") !== -1;
+      if (isPdfFile) {
+        return {
+          bytes: src.bytes,
+          filename: src.filename || `${rid}.pdf`,
+          mimeType: "application/pdf",
+        };
+      }
+    }
+    const detail = DATA.reportsDetailById[rid];
+    if (!detail) return null;
+    let outName = `${rid}.pdf`;
+    if (src && src.filename) {
+      const baseStem = String(src.filename).replace(/\.[^.]+$/, "");
+      if (baseStem) outName = `${baseStem}.pdf`;
+    }
+    return {
+      bytes: buildMinimalPdfBytesFromReportJS(detail),
+      filename: outName,
+      mimeType: "application/pdf",
+    };
   }
 
   const originalFetch = window.fetch.bind(window);
@@ -1853,15 +2021,13 @@ STANDALONE_ENGINE_JS = r"""
         return null;
       }
     }
-    const pdfMatch = u.match(/\/api\/sample-reports\/([^/]+)\/pdf/);
-    if (pdfMatch && window.location.protocol === "file:") {
+    const pdfMatch = u.match(/\/api\/(?:sample-)?reports\/([^/?#]+)\/pdf/);
+    if (pdfMatch && (window.location.protocol === "file:" || window.__STANDALONE_MODE__)) {
       const rid = decodeURIComponent(pdfMatch[1]);
-      const detail = DATA.reportsDetailById[rid];
-      if (detail) {
-        const txt = (detail.pages || []).map((p) => `=== TRANG ${p.page_no}: ${p.section_title || ""} ===\n${p.clean_text || p.raw_text || ""}`).join("\n\n");
-        triggerDownloadBlob(`${rid}_Bao_Cao_Thuong_Nien.txt`, txt, "text/plain;charset=utf-8");
-        return null;
-      }
+      resolveOfflinePdfPayload(rid).then((payload) => {
+        if (payload) triggerDownloadBlob(payload.filename, payload.bytes, payload.mimeType);
+      });
+      return null;
     }
     return originalWindowOpen(url, target);
   };
@@ -1916,6 +2082,13 @@ STANDALONE_ENGINE_JS = r"""
       preservedReviewsMap
     );
     reanalyzed.overall_evaluation.reanalyzed_at = new Date().toISOString();
+    const prevMeta = existing.report_metadata || {};
+    if (prevMeta.has_original_file) {
+      reanalyzed.report_metadata.source_filename = prevMeta.source_filename || null;
+      reanalyzed.report_metadata.source_media_type = prevMeta.source_media_type || null;
+      reanalyzed.report_metadata.has_original_file = Boolean(prevMeta.has_original_file);
+      reanalyzed.report_metadata.has_original_pdf = Boolean(prevMeta.has_original_pdf);
+    }
     DATA.reportsDetailById[rid] = reanalyzed;
     const sumIdx = DATA.reportsSummary.findIndex((x) => x.report_id === rid);
     if (sumIdx >= 0) {
@@ -1966,6 +2139,22 @@ STANDALONE_ENGINE_JS = r"""
     if (path === "/api/reports" && method === "GET") return makeJsonResp(DATA.reportsSummary);
     if (path === "/api/validation-metrics" && method === "GET") return makeJsonResp(DATA.validationMetrics);
     if (path === "/api/sample-reports" && method === "GET") return makeJsonResp(DATA.sampleReports);
+
+    const pdfApiMatch = path.match(/^\/api\/(?:sample-)?reports\/([^/]+)\/pdf$/);
+    if (pdfApiMatch && method === "GET") {
+      const rid = decodeURIComponent(pdfApiMatch[1]);
+      const payload = await resolveOfflinePdfPayload(rid);
+      if (!payload) {
+        return makeJsonResp({ detail: `Không tìm thấy báo cáo '${rid}'.` }, 404);
+      }
+      return new Response(payload.bytes, {
+        status: 200,
+        headers: {
+          "Content-Type": payload.mimeType || "application/pdf",
+          "Content-Disposition": makeContentDispositionJS(payload.filename, `${rid}.pdf`),
+        },
+      });
+    }
 
     const repDetailMatch = path.match(/^\/api\/reports\/([^/]+)$/);
     if (repDetailMatch && method === "GET") {
@@ -2066,6 +2255,9 @@ STANDALONE_ENGINE_JS = r"""
       let rawText = "";
       let pdfDiag = null;
       let hasUploadedFile = false;
+      let uploadedFileBytes = null;
+      let uploadedFileName = null;
+      let uploadedFileType = null;
 
       if (typeof FormData !== "undefined" && formData instanceof FormData) {
         ticker = String(formData.get("ticker") || ticker).toUpperCase().trim() || "DN_MOI";
@@ -2076,7 +2268,16 @@ STANDALONE_ENGINE_JS = r"""
         const fileObj = formData.get("file");
         if (fileObj && typeof fileObj.arrayBuffer === "function" && fileObj.size > 0) {
           hasUploadedFile = true;
-          pdfDiag = await extractTextFromUploadedFileJS(fileObj);
+          uploadedFileBytes = new Uint8Array(await fileObj.arrayBuffer());
+          uploadedFileName = fileObj.name || "report.pdf";
+          const headStr = bytesToLatin1String(
+            uploadedFileBytes.subarray(0, Math.min(1024, uploadedFileBytes.length))
+          );
+          uploadedFileType =
+            uploadedFileName.toLowerCase().endsWith(".pdf") || headStr.indexOf("%PDF") !== -1
+              ? "application/pdf"
+              : fileObj.type || "text/plain";
+          pdfDiag = await extractTextFromUploadedFileJS(fileObj, uploadedFileBytes);
           if (pdfDiag.extractedOk && pdfDiag.rawText && pdfDiag.rawText.trim()) {
             rawText = pdfDiag.rawText;
           } else if (!rawText.trim()) {
@@ -2113,6 +2314,12 @@ STANDALONE_ENGINE_JS = r"""
       }
 
       const reportId = `${ticker}_${fiscalYear}`;
+      if (hasUploadedFile && uploadedFileBytes) {
+        await saveUploadedSourceFileJS(reportId, uploadedFileName, uploadedFileType, uploadedFileBytes);
+      } else {
+        await deleteUploadedSourceFileJS(reportId);
+      }
+
       const newDetail = analyzeCustomReportClientSide(
         rawText,
         {
@@ -2124,6 +2331,16 @@ STANDALONE_ENGINE_JS = r"""
         },
         pdfDiag
       );
+      if (hasUploadedFile && uploadedFileBytes) {
+        newDetail.report_metadata.source_filename = uploadedFileName;
+        newDetail.report_metadata.source_media_type = uploadedFileType;
+        newDetail.report_metadata.has_original_file = true;
+        newDetail.report_metadata.has_original_pdf = uploadedFileType === "application/pdf";
+      } else {
+        newDetail.report_metadata.source_filename = null;
+        newDetail.report_metadata.has_original_file = false;
+        newDetail.report_metadata.has_original_pdf = false;
+      }
       DATA.reportsDetailById[reportId] = newDetail;
       const existingIdx = DATA.reportsSummary.findIndex((x) => x.report_id === reportId);
       const summaryRow = {
@@ -2149,6 +2366,66 @@ STANDALONE_ENGINE_JS = r"""
       else DATA.reportsSummary.unshift(summaryRow);
       persistLocalState();
       return makeJsonResp(newDetail);
+    }
+
+    if (url.startsWith("/api/analytics/company/") && url.endsWith("/timeline") && method === "GET") {
+      const rawTicker = url.replace("/api/analytics/company/", "").replace("/timeline", "");
+      const cleanTicker = decodeURIComponent(rawTicker).trim().toUpperCase();
+      const matched = (DATA.reportsSummary || [])
+        .filter((r) => String(r.ticker || "").trim().toUpperCase() === cleanTicker)
+        .sort((a, b) => Number(a.fiscal_year || 0) - Number(b.fiscal_year || 0));
+      if (!matched.length) {
+        return makeJsonResp({ detail: `Chưa có dữ liệu báo cáo cho mã doanh nghiệp '${cleanTicker}'.` }, 404);
+      }
+      const timeline = [];
+      for (let i = 0; i < matched.length; i++) {
+        const cur = matched[i];
+        const prev = i > 0 ? matched[i - 1] : null;
+        const delta =
+          prev && typeof cur.dti_ar_score === "number" && typeof prev.dti_ar_score === "number"
+            ? Number((cur.dti_ar_score - prev.dti_ar_score).toFixed(2))
+            : null;
+        timeline.push({
+          report_id: cur.report_id,
+          fiscal_year: Number(cur.fiscal_year || 2024),
+          analysis_status: cur.analysis_status || "COMPLETED",
+          dti_ar_score: cur.dti_ar_score,
+          delta_dti_yoy: delta,
+          maturity_level: cur.maturity_level || "",
+          reliability_rate: cur.reliability_rate,
+          faithfulness_rate: cur.faithfulness_rate,
+          pillar_scores: cur.pillar_scores || {},
+        });
+      }
+      const scored = timeline.filter((t) => typeof t.dti_ar_score === "number");
+      const netChange =
+        scored.length >= 2
+          ? Number((scored[scored.length - 1].dti_ar_score - scored[0].dti_ar_score).toFixed(2))
+          : null;
+      return makeJsonResp({
+        ticker: cleanTicker,
+        company_name: matched[matched.length - 1].company_name,
+        industry_id: matched[matched.length - 1].industry_id,
+        years_count: timeline.length,
+        years_covered: timeline.map((t) => t.fiscal_year),
+        net_dti_change: netChange,
+        timeline,
+        anomalies: [],
+      });
+    }
+
+    if (url === "/api/batch-analyze") {
+      return makeJsonResp(
+        { detail: "Phân tích hàng loạt nhiều tệp/ZIP yêu cầu kết nối máy chủ Backend Python (FastAPI)." },
+        400
+      );
+    }
+
+    if (url === "/api/export/validation-report/pdf") {
+      return makeJsonResp(
+        { detail: "Xuất PDF kiểm định trực tiếp từ CSDL yêu cầu kết nối máy chủ Backend Python (FastAPI)." },
+        400
+      );
     }
 
     return makeJsonResp({ detail: "Offline route not found" }, 404);
@@ -2244,12 +2521,21 @@ def sync_dist_bundle() -> None:
     if bundle_pycache.exists():
         shutil.rmtree(bundle_pycache, ignore_errors=True)
 
-    for rel in ("app.py", "build_package.py", "desktop_launcher.py", "README.md", "requirements.txt"):
+    for rel in (
+        "app.py",
+        "build_package.py",
+        "desktop_launcher.py",
+        "README.md",
+        "requirements.txt",
+        "requirements-ml-ocr.txt",
+        "Dockerfile",
+        "docker-compose.yml",
+    ):
         src = ROOT / rel
         if src.exists():
             shutil.copy2(src, BUNDLE_DIR / rel)
 
-    for folder in ("backend", "frontend", "db", "docs", "tests"):
+    for folder in ("backend", "frontend", "db", "docs", "tests", "ml_pipeline"):
         src_dir = ROOT / folder
         dst_dir = BUNDLE_DIR / folder
         if not src_dir.exists():
