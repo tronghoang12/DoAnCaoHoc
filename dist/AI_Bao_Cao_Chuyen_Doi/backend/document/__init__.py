@@ -36,6 +36,7 @@ from backend.document.pdf_generator import (
     generate_pdf_bytes_from_report_data,
     generate_sample_pdf_bytes,
 )
+from backend.document.validation_exporter import generate_validation_report_pdf_bytes
 
 __all__ = [
     "normalize_vietnamese_unicode",
@@ -66,4 +67,5 @@ __all__ = [
     "get_sample_report_by_id",
     "generate_pdf_bytes_from_report_data",
     "generate_sample_pdf_bytes",
+    "generate_validation_report_pdf_bytes",
 ]

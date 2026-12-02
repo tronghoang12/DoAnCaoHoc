@@ -43,6 +43,13 @@ from backend.db.analytics_repo import (
     get_validation_metrics_from_db,
     update_batch_job,
 )
+from backend.db.storage import (
+    get_storage_root,
+    get_storage_stats,
+    infer_document_media_type,
+    read_document_bytes,
+    store_document_bytes,
+)
 
 __all__ = [
     "BASE_DIR",
@@ -67,4 +74,9 @@ __all__ = [
     "update_batch_job",
     "get_batch_job",
     "get_company_timeline",
+    "get_storage_root",
+    "get_storage_stats",
+    "infer_document_media_type",
+    "read_document_bytes",
+    "store_document_bytes",
 ]
