@@ -218,11 +218,17 @@ def _extract_pymupdf_page_text(page: Any) -> Tuple[str, int, int]:
             return "", legacy_repaired, corrupted_filtered
         return _repair_vietnamese_text(fallback), legacy_repaired, corrupted_filtered
 
-    # Append compact pipe-formatted tables when PyMuPDF detects real multi-column tables
+    # Append compact pipe-formatted tables when PyMuPDF detects real multi-column tables.
+    # Explicitly disable PyMuPDF 2.x ONNX layout engine (`use_layout=False`) to prevent
+    # native C access violations in `BoxRFDGNN`/`page_get_textpage` on complex HoSE PDFs
+    # while keeping line-based table extraction fast and deterministic.
     table_blocks: List[str] = []
     if hasattr(page, "find_tables"):
         try:
-            tf = page.find_tables()
+            try:
+                tf = page.find_tables(use_layout=False)
+            except TypeError:
+                tf = page.find_tables()
             tables = getattr(tf, "tables", None) or []
             existing_joined = " ".join(lines_out)
             for tbl in tables[:4]:
