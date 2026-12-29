@@ -6,7 +6,7 @@
 
 ## 1. Giới thiệu Tổng quan
 
-Phần mềm **"AI Báo Cáo Chuyển Đổi"** được thiết kế và phát triển phục vụ Đề án Tốt nghiệp tại **MP Transformation**, giải quyết bài toán tự động hóa bóc tách, gán nhãn **18 trường dữ liệu Chuyển đổi số (`CX1` → `DA3`)** từ Báo cáo Thường niên (PDF/Văn bản) của các doanh nghiệp Việt Nam thuộc 03 nhóm ngành trọng điểm:
+Phần mềm **"AI Báo Cáo Chuyển Đổi"** được thiết kế và phát triển phục vụ Đề án Tốt nghiệp tại **Đại Học Công Nghiệp Hà Nội**, giải quyết bài toán tự động hóa bóc tách, gán nhãn **18 trường dữ liệu Chuyển đổi số (`CX1` → `DA3`)** từ Báo cáo Thường niên (PDF/Văn bản) của các doanh nghiệp Việt Nam thuộc 03 nhóm ngành trọng điểm:
 - **`NH` — Ngân hàng – Tài chính** (Vietcombank, BIDV,...)
 - **`CN` — Công nghệ – Viễn thông** (FPT, Viettel Construction,...)
 - **`SX` — Sản xuất – Bán lẻ** (Hòa Phát, Vinamilk,...)
