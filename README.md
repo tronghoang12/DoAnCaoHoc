@@ -1,4 +1,4 @@
-# AI BÁO CÁO CHUYỂN ĐỔI — MP Transformation
+# AI BÁO CÁO CHUYỂN ĐỔI 
 
 **Hệ thống Phân tích Báo cáo Thường niên & Đánh giá Mức độ Chuyển đổi số Doanh nghiệp theo 06 Trụ cột – 18 Chỉ báo DTI kết hợp PhoBERT, NER, Hybrid RAG-LLM và Trọng số kết hợp AHP – Entropy.**
 
